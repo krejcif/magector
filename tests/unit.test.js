@@ -5619,14 +5619,24 @@ function testMcpServerEnv() {
     'A relative MAGECTOR_MODELS is written absolute (the server starts in another cwd)'
   );
   assertEq(
-    json(mcpServerEnv(root, db, { anthropicApiKey: 'sk-test' }, { MAGECTOR_MODELS: '/m' })),
-    json({ MAGENTO_ROOT: root, MAGECTOR_DB: db, MAGECTOR_MODELS: m, ANTHROPIC_API_KEY: 'sk-test' }),
+    json(mcpServerEnv(root, db, { litellmApiKey: 'sk-test' }, { MAGECTOR_MODELS: '/m' })),
+    json({ MAGENTO_ROOT: root, MAGECTOR_DB: db, MAGECTOR_MODELS: m, LITELLM_API_KEY: 'sk-test' }),
     'The API key is still added, after the paths'
   );
   assertEq(
-    json(mcpServerEnv(root, db, { anthropicApiKey: 'sk-test' }, {})),
-    json({ MAGENTO_ROOT: root, MAGECTOR_DB: db, ANTHROPIC_API_KEY: 'sk-test' }),
-    'API key without MAGECTOR_MODELS: unchanged from before'
+    json(mcpServerEnv(root, db, { litellmApiKey: 'sk-test' }, {})),
+    json({ MAGENTO_ROOT: root, MAGECTOR_DB: db, LITELLM_API_KEY: 'sk-test' }),
+    'LiteLLM key is configured without a model path'
+  );
+  assertEq(
+    json(mcpServerEnv(root, db, { litellmApiKey: 'sk-test' }, { LITELLM_BASE_URL: 'https://litellm.magexo.cz' })),
+    json({ MAGENTO_ROOT: root, MAGECTOR_DB: db, LITELLM_BASE_URL: 'https://litellm.magexo.cz', LITELLM_API_KEY: 'sk-test' }),
+    'The IDE-launched server receives the configured LiteLLM URL and virtual key'
+  );
+  assertEq(
+    json(mcpServerEnv(root, db, {}, { LITELLM_BASE_URL: '' })),
+    json({ MAGENTO_ROOT: root, MAGECTOR_DB: db }),
+    'An empty LiteLLM URL leaves the proxy default in effect'
   );
 }
 

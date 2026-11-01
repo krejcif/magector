@@ -69,7 +69,7 @@ function detectIDEs(projectPath) {
  * MAGECTOR_MODELS (the model location chosen for this run) has to be written down here,
  * or the server cannot find the model that was just downloaded there.
  */
-export function mcpServerEnv(projectPath, dbPath, { anthropicApiKey } = {}, env = process.env) {
+export function mcpServerEnv(projectPath, dbPath, { litellmApiKey } = {}, env = process.env) {
   const serverEnv = {
     MAGENTO_ROOT: projectPath,
     MAGECTOR_DB: dbPath
@@ -78,8 +78,11 @@ export function mcpServerEnv(projectPath, dbPath, { anthropicApiKey } = {}, env 
     // Absolute: the server starts in whatever directory the IDE picks, not in this cwd.
     serverEnv.MAGECTOR_MODELS = path.resolve(env.MAGECTOR_MODELS);
   }
-  if (anthropicApiKey) {
-    serverEnv.ANTHROPIC_API_KEY = anthropicApiKey;
+  if (env.LITELLM_BASE_URL) {
+    serverEnv.LITELLM_BASE_URL = env.LITELLM_BASE_URL;
+  }
+  if (litellmApiKey) {
+    serverEnv.LITELLM_API_KEY = litellmApiKey;
   }
   return serverEnv;
 }
@@ -87,8 +90,8 @@ export function mcpServerEnv(projectPath, dbPath, { anthropicApiKey } = {}, env 
 /**
  * Write MCP server configuration for the given IDE(s).
  */
-function writeMcpConfig(projectPath, ides, dbPath, { anthropicApiKey } = {}) {
-  const env = mcpServerEnv(projectPath, dbPath, { anthropicApiKey });
+function writeMcpConfig(projectPath, ides, dbPath, { litellmApiKey } = {}) {
+  const env = mcpServerEnv(projectPath, dbPath, { litellmApiKey });
   const mcpEntry = {
     command: 'npx',
     args: ['-y', 'magector@latest', 'mcp'],
@@ -312,18 +315,18 @@ export async function init(projectPath, opts = {}) {
   if (ideNames.length === 0) ideNames.push('Cursor', 'Claude Code');
   console.log(`  Detected: ${ideNames.join(' + ') || 'none (configuring both)'}`);
 
-  // 6. Optional: Anthropic API key for LLM description enrichment
-  let anthropicApiKey = '';
-  anthropicApiKey = await askQuestion('\nAnthropic API key (optional, enables LLM enrichment — press Enter to skip): ');
-  if (anthropicApiKey) {
+  // 6. Optional: LiteLLM API key for LLM description enrichment
+  let litellmApiKey = '';
+  litellmApiKey = await askQuestion('\nLiteLLM API key (optional, enables LLM enrichment — press Enter to skip): ');
+  if (litellmApiKey) {
     console.log('  API key will be stored in MCP config.');
   } else {
-    console.log('  Skipped. You can add ANTHROPIC_API_KEY to MCP config later.');
+    console.log('  Skipped. You can add LITELLM_API_KEY to MCP config later.');
   }
 
   // 7. Write MCP config
   console.log('\nWriting MCP config...');
-  const mcpFiles = writeMcpConfig(projectPath, ides, dbPath, { anthropicApiKey });
+  const mcpFiles = writeMcpConfig(projectPath, ides, dbPath, { litellmApiKey });
   mcpFiles.forEach(f => console.log(`  ${f}`));
 
   // 8. Write rules
@@ -376,14 +379,14 @@ export async function setup(projectPath) {
 
   console.log(`Detected: ${ideNames.join(' + ')}`);
 
-  let anthropicApiKey = await askQuestion('\nAnthropic API key (optional, enables LLM enrichment — press Enter to skip): ');
-  if (anthropicApiKey) {
+  let litellmApiKey = await askQuestion('\nLiteLLM API key (optional, enables LLM enrichment — press Enter to skip): ');
+  if (litellmApiKey) {
     console.log('  API key will be stored in MCP config.');
   } else {
-    console.log('  Skipped. You can add ANTHROPIC_API_KEY to MCP config later.');
+    console.log('  Skipped. You can add LITELLM_API_KEY to MCP config later.');
   }
 
-  const mcpFiles = writeMcpConfig(projectPath, ides, dbPath, { anthropicApiKey });
+  const mcpFiles = writeMcpConfig(projectPath, ides, dbPath, { litellmApiKey });
   console.log('\nMCP config:');
   mcpFiles.forEach(f => console.log(`  ${f}`));
 

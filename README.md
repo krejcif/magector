@@ -238,7 +238,7 @@ For another MCP client, or to write the config by hand, use the entry `init` wri
 }
 ```
 
-`init` writes `magector@latest`; a pinned version is shown here. `init` adds `MAGECTOR_MODELS` (absolute) when it is set, and `ANTHROPIC_API_KEY` when you enter a key.
+`init` writes `magector@latest`; a pinned version is shown here. `init` adds `MAGECTOR_MODELS` (absolute) when it is set, and `LITELLM_API_KEY` when you enter a key. A configured `LITELLM_BASE_URL` is also forwarded.
 
 ---
 
@@ -254,7 +254,7 @@ Commands:
   search      Search the index semantically
   serve       Start persistent server mode (stdin/stdout JSON protocol)
   request     Answer serve requests that need no index (grep, data.db state, AST queries) from stdin
-  describe    Generate LLM descriptions for di.xml files (requires an Anthropic API key)
+  describe    Generate LLM descriptions for di.xml files (requires a LiteLLM API key)
   validate    Run the validation suite (downloads Magento if no root is given)
   download    Download Magento 2 Open Source
   stats       Show index statistics
@@ -300,12 +300,12 @@ magector-core describe -m <PATH> [OPTIONS]
 Options:
   -m, --magento-root <PATH>   Path to Magento root directory (required)
   -o, --output <PATH>         Output SQLite database [default: ./.magector/sqlite.db]
-      --api-key <KEY>         Anthropic API key [default: $ANTHROPIC_API_KEY]
-      --model <MODEL>         Model [default: claude-sonnet-4-5-20250929]
+      --api-key <KEY>         LiteLLM API key [default: $LITELLM_API_KEY]
+      --model <MODEL>         Model [default: anthropic/claude-sonnet-4-6]
       --force                 Re-describe all files (ignore cache)
 ```
 
-Generates natural-language descriptions of di.xml files using the Anthropic API. Descriptions are stored in a SQLite database and used during indexing to enrich embeddings. Only files with changed content hashes are re-described (incremental by default).
+Generates natural-language descriptions of di.xml files using the Anthropic Messages API through LiteLLM. Descriptions are stored in a SQLite database and used during indexing to enrich embeddings. Only files with changed content hashes are re-described (incremental by default).
 
 #### `serve`
 
@@ -347,7 +347,7 @@ On start, serve prints a ready line: `{"ok":true,"ready":true,"vectors":N,"watch
 // Descriptions (all LLM descriptions from SQLite DB):
 {"command":"descriptions"}
 // Response:
-{"ok":true,"data":{"app/code/Magento/Catalog/etc/di.xml":{"hash":"...","description":"...","model":"claude-sonnet-4-5-20250929","timestamp":1769875137},...}}
+{"ok":true,"data":{"app/code/Magento/Catalog/etc/di.xml":{"hash":"...","description":"...","model":"anthropic/claude-sonnet-4-6","timestamp":1769875137},...}}
 
 // Describe (generate descriptions + re-index the described files):
 {"command":"describe","magento_root":"/var/www/html","force":false}
@@ -406,7 +406,7 @@ Put the path first when you pass both a path and options. `init` takes the first
 
 `init` always writes the index to `<path>/.magector/index.db` (it ignores `MAGECTOR_DB`) and does not take the `.magector/reindex.pid` lock, so do not run it while another indexer is running on the same root.
 
-The `describe` command and `magento_describe` MCP tool require an Anthropic API key. During `npx magector init`, you are prompted to paste your key (optional). If provided, it is stored in the MCP config file as the `ANTHROPIC_API_KEY` environment variable so the MCP server can use it. For Claude Code that file is `<project>/.mcp.json`, and `init` adds only `.magector/` to `.gitignore`: keep `.mcp.json` out of git, or leave the key out and set `ANTHROPIC_API_KEY` in your environment or a user-level config instead. You can also set it later by adding `"ANTHROPIC_API_KEY": "sk-..."` to the `env` section in `.mcp.json` or `~/.cursor/mcp.json`.
+The `describe` command and `magento_describe` MCP tool require a LiteLLM API key. During `npx magector init`, you are prompted to paste your key (optional). If provided, it is stored in the MCP config file as the `LITELLM_API_KEY` environment variable so the MCP server can use it. For Claude Code that file is `<project>/.mcp.json`, and `init` adds only `.magector/` to `.gitignore`: keep `.mcp.json` out of git, or leave the key out and set `LITELLM_API_KEY` in your environment or a user-level config instead. You can also set it later by adding `"LITELLM_API_KEY": "sk-..."` to the `env` section in `.mcp.json` or `~/.cursor/mcp.json`.
 
 ### Environment Variables
 
@@ -438,7 +438,8 @@ The `describe` command and `magento_describe` MCP tool require an Anthropic API 
 | `MAGECTOR_PHP` | Command that runs PHP 8.1+ able to load the Magento root, for the native `magento_validate_config` (the PHP program is piped to its stdin), e.g. `docker exec -i -u www-data <container> php`, `warden env exec -T php-fpm php`, `ddev exec php`. Only an explicit command is used — never `php` from `PATH`: the native check loads the project's autoloader and bootstraps Magento (which writes its DI config to the configured cache; with `var/.regenerate` present the areas are not read, as bootstrapping would delete `generated/` and `var/cache`). Unset: built-in check. | — |
 | `MAGECTOR_PHP_TIMEOUT_MS` | Time limit of one native check (it runs asynchronously; the server keeps answering). | `120000` |
 | `MAGECTOR_PHP_ROOT` | The Magento root as `MAGECTOR_PHP` sees it (inside the container) | `MAGENTO_ROOT` |
-| `ANTHROPIC_API_KEY` | API key for description generation (`describe` command) | — |
+| `LITELLM_API_KEY` | LiteLLM virtual key required for description generation (`describe` command) | — |
+| `LITELLM_BASE_URL` | LiteLLM proxy base URL; descriptions use `{base}/v1/messages` with Bearer authorization | `https://litellm.magexo.cz` |
 
 These defaults apply to the Node.js CLI and the MCP server. The Rust core's own `-d` flag (see above) defaults to `./.magector/index.db` in its working directory, and its `-c` flag to `./models`.
 
@@ -698,7 +699,7 @@ disabled with `disabled="true"` as active.
 |------|------------|-------------|
 | `magento_module_structure` | `moduleName`* | Show module structure -- controllers, models, blocks, plugins, observers, configs |
 | `magento_index` | `path` | Re-index the codebase, or the directory given in `path`, without blocking the server. The index is always written to the configured `MAGECTOR_DB`, so a `path` other than the project root replaces the project's index with that tree. Returns the last 16 KB of the indexer output (the last 4 MB of each output stream is logged to `.magector/magector.log`) and starts the method-chain enrichment in the background. The serve process picks up the new index at its next watcher check |
-| `magento_describe` | `force` (default false) | Generate LLM descriptions for di.xml files (requires `ANTHROPIC_API_KEY`), stored in `.magector/sqlite.db`, then re-index the described files |
+| `magento_describe` | `force` (default false) | Generate LLM descriptions for di.xml files (requires `LITELLM_API_KEY`), stored in `.magector/sqlite.db`, then re-index the described files |
 | `magento_stats` | — | View index statistics |
 | `magento_batch` | `queries`* (max 10 items of `{tool, args}`) | Run up to 10 calls in parallel in one MCP round trip. Supported tools: `magento_search`, `find_class`, `find_method`, `find_plugin`, `find_observer`, `find_config`, `find_event_flow`, `find_di_wiring`, `find_callers`, `module_structure`, `trace_dependency`, `impact_analysis`, `trace_config`, `grep`, `read`, `ast_search`, `find_dataobject_issues`, `find_null_risks` (all with the `magento_` prefix); any other tool returns "Unsupported batch tool" |
 | `magento_grep` | `pattern`*, `path`, `include` (default `*.php`), `ignoreCase` (default false), `maxResults` (default 50), `context` (default 4), `filesOnly` (default false) | Exact text/regex search across PHP/XML/PHTML files. Runs in the Rust core (files matched in parallel; a one-shot `magector-core request` while serve sleeps), falling back to `grep -rn -E`. `filesOnly` works like `grep -l` |
@@ -995,13 +996,13 @@ A January 2026 evaluation (`tests/results/sona-eval-report.json`, 180 evaluation
 
 ### 7. LLM Description Enrichment
 
-Magector can generate natural-language descriptions of di.xml files using the Anthropic API and embed them into the vector index, so queries about dependency injection can match di.xml files by their described purpose.
+Magector can generate natural-language descriptions of di.xml files using the Anthropic Messages API through LiteLLM and embed them into the vector index, so queries about dependency injection can match di.xml files by their described purpose.
 
 **Workflow:**
 
 ```bash
 # 1. Generate descriptions (incremental — only re-describes changed files)
-ANTHROPIC_API_KEY=sk-... npx magector describe /path/to/magento
+LITELLM_API_KEY=sk-... npx magector describe /path/to/magento
 
 # 2. Re-index with descriptions embedded into vectors
 npx magector index /path/to/magento
@@ -1009,7 +1010,7 @@ npx magector index /path/to/magento
 
 Or via the MCP tool: `magento_describe()` generates descriptions and re-indexes the described files in one step.
 
-**How it works:** Each di.xml file is sent to Claude Sonnet (`claude-sonnet-4-5-20250929` by default) with a prompt aimed at search retrieval. The resulting description is stored in a SQLite database (`.magector/sqlite.db`). During indexing, descriptions are prepended to the embedding text as `"Description: {text}\n\n"` before the raw file content, placing the described terms (preferences, plugins, virtual types, subsystem names) within the model's 256-token window.
+**How it works:** Each di.xml file is sent through the LiteLLM proxy to Claude Sonnet (`anthropic/claude-sonnet-4-6` by default) with a prompt aimed at search retrieval. The resulting description is stored in a SQLite database (`.magector/sqlite.db`). During indexing, descriptions are prepended to the embedding text as `"Description: {text}\n\n"` before the raw file content, placing the described terms (preferences, plugins, virtual types, subsystem names) within the model's 256-token window.
 
 ---
 

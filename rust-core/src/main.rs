@@ -148,7 +148,7 @@ enum Commands {
         #[arg(short = 'o', long, default_value = "./.magector/sqlite.db")]
         output: PathBuf,
 
-        /// Anthropic API key (falls back to ANTHROPIC_API_KEY env var)
+        /// LiteLLM API key (falls back to LITELLM_API_KEY env var)
         #[arg(long)]
         api_key: Option<String>,
 
@@ -330,9 +330,9 @@ fn main() -> Result<()> {
             force,
         } => {
             let api_key = api_key
-                .or_else(|| std::env::var("ANTHROPIC_API_KEY").ok())
+                .or_else(|| std::env::var("LITELLM_API_KEY").ok())
                 .unwrap_or_else(|| {
-                    eprintln!("Error: No API key provided. Use --api-key or set ANTHROPIC_API_KEY env var.");
+                    eprintln!("Error: No API key provided. Use --api-key or set LITELLM_API_KEY env var.");
                     std::process::exit(1);
                 });
             let report = magector_core::describe::describe_di_xml_files(
@@ -878,7 +878,7 @@ fn handle_serve_request(
             let force = req.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
             let api_key = req.get("api_key").and_then(|v| v.as_str())
                 .map(|s| s.to_string())
-                .or_else(|| std::env::var("ANTHROPIC_API_KEY").ok());
+                .or_else(|| std::env::var("LITELLM_API_KEY").ok());
             let model = req.get("model").and_then(|v| v.as_str());
 
             if mg_root.is_empty() {
@@ -887,7 +887,7 @@ fn handle_serve_request(
 
             let api_key = match api_key {
                 Some(k) => k,
-                None => return r#"{"ok":false,"error":"No API key. Set ANTHROPIC_API_KEY env var."}"#.to_string(),
+                None => return r#"{"ok":false,"error":"No API key. Set LITELLM_API_KEY env var."}"#.to_string(),
             };
 
             match magector_core::describe::describe_di_xml_files(

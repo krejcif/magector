@@ -319,15 +319,15 @@ function runStats() {
 async function runDescribe(targetPath) {
   const config = getConfig();
   const root = targetPath || config.magentoRoot;
+  if (!process.env.LITELLM_API_KEY) {
+    console.error('Error: LITELLM_API_KEY environment variable is required for description generation.');
+    process.exit(1);
+  }
+
   const binary = resolveBinary();
   const opts = parseArgs(args.slice(1));
   mkdirSync(path.resolve(root, '.magector'), { recursive: true });
   const outputPath = path.resolve(root, '.magector', 'sqlite.db');
-
-  if (!process.env.ANTHROPIC_API_KEY) {
-    console.error('Error: ANTHROPIC_API_KEY environment variable is required for description generation.');
-    process.exit(1);
-  }
 
   console.log(`\nGenerating LLM descriptions for di.xml files`);
   console.log(`Magento root: ${path.resolve(root)}`);

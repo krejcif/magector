@@ -59,3 +59,32 @@ rust-core/magector-core-*-compat
 
 # Log written by the MCP server when tests run against a fixture
 tests/fixtures/*/.magector/
+
+# ~/Projects convention (ruflo runtime, CoW clones)
+.env.*
+!.env.example
+!.env.*.example
+.claude-flow/data/
+.claude-flow/logs/
+.claude-flow/sessions/
+.venv/
+__pycache__/
+dist/
+.next/
+.turbo/
+target/
+.swarm/
+ruvector.db-*
+.claude-flow/models/
+.claude-flow/daemon.*
+_wt/
+.claude/settings.local.json
+.claude-flow/policy/state.json
+.claude-flow/policy/ledger-anchors.json
+.claude-flow/mods/
+.claude/memory.db
+
+# SQLite runtime files
+data.db-shm
+data.db-wal
+magector.manifest

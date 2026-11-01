@@ -6,6 +6,8 @@
       "cwd": "/Users/file/Code/magector",
       "env": {
         "MAGENTO_ROOT": "/path/to/your/magento",
+        "LITELLM_BASE_URL": "https://litellm.magexo.cz",
+        "LITELLM_API_KEY": "<your-litellm-virtual-key>",
         "MAGECTOR_DB": "/Users/file/Code/magector/magector.db"
       }
     }

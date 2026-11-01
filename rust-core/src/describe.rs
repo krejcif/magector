@@ -1,6 +1,6 @@
 //! LLM-based description generation for di.xml files.
 //!
-//! Uses the Anthropic Messages API (Claude Sonnet) for generating natural language
+//! Uses the Anthropic Messages API through LiteLLM (Claude Sonnet) for generating natural language
 //! descriptions of Magento 2 di.xml files.
 //! Descriptions are stored in a SQLite database (`sqlite.db`).
 
@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use walkdir::WalkDir;
 
-const ANTHROPIC_API_URL: &str = "https://api.anthropic.com/v1/messages";
-const DEFAULT_MODEL: &str = "claude-sonnet-4-5-20250929";
+const DEFAULT_BASE_URL: &str = "https://litellm.magexo.cz";
+const DEFAULT_MODEL: &str = "anthropic/claude-sonnet-4-6";
 
 const SYSTEM_PROMPT: &str = "You are a code documentation assistant specializing in Magento 2 / Adobe Commerce. Your descriptions will be embedded alongside file paths in a semantic search index. Write descriptions that maximize search retrieval — include the key Magento concepts, patterns, class names, and subsystem terms that a developer would search for when looking for this file.";
 
@@ -201,10 +201,11 @@ fn now_timestamp() -> u64 {
         .as_secs()
 }
 
-/// Generate a description for a single di.xml file via the Anthropic Messages API.
+/// Generate a description for a single di.xml file via LiteLLM's Anthropic Messages API.
 fn generate_description(
     agent: &ureq::Agent,
     api_key: &str,
+    api_url: &str,
     model: &str,
     path: &str,
     content: &str,
@@ -228,8 +229,8 @@ fn generate_description(
 
     loop {
         let result = agent
-            .post(ANTHROPIC_API_URL)
-            .header("x-api-key", api_key)
+            .post(api_url)
+            .header("Authorization", &format!("Bearer {}", api_key))
             .header("anthropic-version", "2023-06-01")
             .send_json(&request);
 
@@ -258,10 +259,10 @@ fn generate_description(
                     continue;
                 }
 
-                anyhow::bail!("Anthropic API error: HTTP {}", status);
+                anyhow::bail!("LiteLLM API error: HTTP {}", status);
             }
             Err(e) => {
-                anyhow::bail!("Failed to send request to Anthropic API: {}", e);
+                anyhow::bail!("Failed to send request to LiteLLM API: {}", e);
             }
         }
     }
@@ -277,7 +278,22 @@ pub fn describe_di_xml_files(
 ) -> Result<DescribeReport> {
     use indicatif::{ProgressBar, ProgressStyle};
 
+    anyhow::ensure!(
+        !api_key.trim().is_empty(),
+        "LITELLM_API_KEY is required for description generation."
+    );
+    let base_url = std::env::var("LITELLM_BASE_URL")
+        .ok()
+        .filter(|url| !url.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
+    let api_url = format!("{}/v1/messages", base_url.trim().trim_end_matches('/'));
     let model = model.unwrap_or(DEFAULT_MODEL);
+    let model = if model.contains('/') {
+        model.to_string()
+    } else {
+        format!("anthropic/{}", model)
+    };
+    let model = model.as_str();
     let db = DescriptionDb::open(descriptions_path)?;
     let di_files = find_di_xml_files(magento_root);
 
@@ -344,7 +360,7 @@ pub fn describe_di_xml_files(
     for (rel_path, content, hash) in &to_process {
         pb.set_message(rel_path.clone());
 
-        match generate_description(&agent, api_key, model, rel_path, content) {
+        match generate_description(&agent, api_key, &api_url, model, rel_path, content) {
             Ok(description) => {
                 if let Err(e) = db.upsert(rel_path, hash, &description, model, now_timestamp()) {
                     eprintln!("\nWarning: failed to save description: {}", e);

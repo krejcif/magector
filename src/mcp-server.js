@@ -6177,7 +6177,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     },
     {
       name: 'magento_describe',
-      description: 'Generate LLM-powered natural language descriptions for di.xml files using Claude Sonnet via the Anthropic API. Requires ANTHROPIC_API_KEY env var. Descriptions are cached and automatically attached to search results for di.xml files.',
+      description: 'Generate LLM-powered natural language descriptions for di.xml files using Claude Sonnet via the LiteLLM proxy. Requires LITELLM_API_KEY env var. Descriptions are cached and automatically attached to search results for di.xml files.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -7625,9 +7625,9 @@ const _callToolHandler = async (request) => {
           };
         }
 
-        if (!process.env.ANTHROPIC_API_KEY) {
+        if (!process.env.LITELLM_API_KEY) {
           return {
-            content: [{ type: 'text', text: 'Error: ANTHROPIC_API_KEY environment variable is required for description generation.' }],
+            content: [{ type: 'text', text: 'Error: LITELLM_API_KEY environment variable is required for description generation.' }],
             isError: true
           };
         }
