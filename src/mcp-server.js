@@ -53,6 +53,7 @@ import { walkPhpFiles, buildPhpScan as buildPhpScanData, scanPhpFile as scanPhpF
 import { extractJson } from './cli-json.js';
 import { resolveIndexRoot } from './index-root.js';
 import { isClassCandidate } from './find-class-filter.js';
+import { runGrep, incompleteNote } from './grep-run.js';
 import { loadSnapshot, writeSnapshot, acquireScanLock, releaseScanLock, scanLockHolder, waitForScanLock } from './php-scan-snapshot.js';
 import { createRequire } from 'module';
 const __pkg = createRequire(import.meta.url)('../package.json');
@@ -3322,10 +3323,25 @@ async function collectPluginRegistrations(targetClass, targetMethod) {
       const declared = file && parsePhpFile(readFileSync(file, 'utf-8')).types.find(t => t.fqcn.toLowerCase() === real.toLowerCase());
       classStatus = { ...classStatus, isAbstract: !!declared?.isAbstract };
     } catch { /* unreadable: unknown */ }
+    // The interceptor is generated for the class that is instantiated: a plugin reached through a
+    // preference runs on that class, and a plugin on the requested type is inherited by the class its
+    // preference names (area of the declaration, global preferences included) — a method only the
+    // substituted subclass declares is intercepted (was: checked on the requested class only)
+    const runsOnFor = reg => {
+      if (reg.viaPreference) return [reg.viaPreference];
+      const out = [real];
+      try {
+        const inst = resolveInstance(model, real, reg.area || 'global').real;
+        if (inst && inst !== real) out.push(inst);
+      } catch { /* unresolved: the requested class only */ }
+      return out;
+    };
     for (const reg of diRegistrations) {
+      const classes = runsOnFor(reg);
       for (const m of reg.methods || []) {
-        const st = interceptionStatus(real, m.targetMethod, ancestorsOf, membersOf);
-        if (st.interceptable === false) m.notIntercepted = st.reason;
+        const statuses = classes.map(c => interceptionStatus(c, m.targetMethod, ancestorsOf, membersOf));
+        if (statuses.some(st => st.interceptable !== false)) continue;
+        m.notIntercepted = statuses[0].reason;
       }
     }
   }
@@ -8680,18 +8696,15 @@ const _callToolHandler = async (request) => {
                   if (!batchFilesOnly && batchCtx > 0) gArgs.push('-C', String(batchCtx));
                   for (const pat of expandIncludePattern(include)) gArgs.push('--include=' + pat);
                   gArgs.push('--', a.pattern, searchPath);
-                  let out;
-                  try {
-                    out = execFileSync('grep', gArgs, { cwd: config.magentoRoot, encoding: 'utf-8', timeout: 15000, maxBuffer: 5 * 1024 * 1024, stdio: ['pipe', 'pipe', 'pipe'] });
-                  } catch (err) { out = err.stdout || ''; }
-                  const gLines = out.trim().split('\n').filter(Boolean);
+                  const { lines: gLines, incomplete } = runGrep(gArgs, { cwd: config.magentoRoot, timeoutMs: 15000, maxBuffer: 5 * 1024 * 1024 });
+                  if (incomplete) logToFile('WARN', `batch grep: incomplete result for pattern "${a.pattern}": ${incomplete}`);
                   if (batchFilesOnly) {
                     text = `Files matching \`${a.pattern}\` (${gLines.length}):\n`;
-                    for (const gl of gLines.slice(0, maxRes)) text += gl + '\n';
                   } else {
                     text = `Found ${gLines.length} matches${gLines.length > maxRes ? ` (showing ${maxRes})` : ''}:\n`;
-                    for (const gl of gLines.slice(0, maxRes)) text += gl + '\n';
                   }
+                  text += incompleteNote(incomplete, gLines.length);
+                  for (const gl of gLines.slice(0, maxRes)) text += gl + '\n';
                 }
                 break;
               }
@@ -8820,25 +8833,17 @@ const _callToolHandler = async (request) => {
           grepArgs.push('--include=' + pat);
         }
         grepArgs.push('--', args.pattern, searchPath);
-        try {
-          output = execFileSync('grep', grepArgs, {
-            cwd: root, encoding: 'utf-8', timeout: 30000,
-            maxBuffer: 10 * 1024 * 1024,
-            stdio: ['pipe', 'pipe', 'pipe']
-          });
-        } catch (err) {
-          // grep returns exit code 1 when no matches found
-          output = err.stdout || '';
-          if (err.killed) logToFile('WARN', `grep: timed out after 30s for pattern "${args.pattern}"`);
-        }
+        // exit 1 = no match (an answer); a timeout, the output cap or exit 2 = incomplete, said so
+        const { lines, incomplete } = runGrep(grepArgs, { cwd: root, timeoutMs: 30000, maxBuffer: 10 * 1024 * 1024 });
+        if (incomplete) logToFile('WARN', `grep: incomplete result for pattern "${args.pattern}": ${incomplete}`);
         const grepElapsed = Date.now() - grepStart;
-        const lines = output.trim().split('\n').filter(Boolean);
         const total = lines.length;
         if (grepElapsed > 5000) logToFile('WARN', `grep: slow query "${args.pattern}" — ${total} matches in ${grepElapsed}ms`);
         const truncated = lines.slice(0, maxResults);
         let text = filesOnly
           ? `## grep (files only): \`${args.pattern}\`\nFound **${total}** file(s)${total > maxResults ? ` (showing first ${maxResults})` : ''}. Use magento_read with methodName to read specific methods.\n\n`
           : `## grep: \`${args.pattern}\`\nFound **${total}** matches${total > maxResults ? ` (showing first ${maxResults})` : ''}\n\n`;
+        text += incompleteNote(incomplete, total);
         for (const line of truncated) {
           text += line + '\n';
         }

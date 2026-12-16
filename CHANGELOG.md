@@ -6,6 +6,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). Versions corresp
 
 ## [Unreleased]
 
+## [2.24.2] - 2026-12-16
+
+### Fixed
+- A module whose `registration.php` registers it deeper than two directories below itself (`__DIR__ . '/src/Vendor/Module'`) was not found, so its `etc/` files (di.xml, events.xml, webapi.xml, …) were missing from `magento_find_observer`, `magento_find_plugin`, `magento_find_api` and the other config-based tools. The registered path is now read from the `registration.php`.
+- `magento_find_plugin` marked a plugin method "does not run: no method" when the method exists only on the class a preference substitutes for the requested type. The check now uses the class that is instantiated: the preference class for plugins reached through it, and for plugins on the requested type also the class its preference names.
+- `magento_grep` (and grep in `magento_batch`) reported a timed-out, truncated or failed external grep as a complete answer — a killed search could read as "Found 0 matches". The answer now says the result is incomplete and why (timeout, output cap, grep error such as an invalid regex).
+
 ## [2.24.1] - 2026-11-19
 
 ### Fixed

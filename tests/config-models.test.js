@@ -23,7 +23,7 @@ import { mkdtempSync, rmSync, cpSync, writeFileSync, mkdirSync, readFileSync, sy
 import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { shortenEntityName, dbElementName, magentoGraphqlChunks, discoverModules } from '../src/magento-config.js';
+import { shortenEntityName, dbElementName, magentoGraphqlChunks, discoverModules, registeredSubdirs } from '../src/magento-config.js';
 import { parseConfigPhpModules } from '../src/di-config.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -235,6 +235,9 @@ async function main() {
     check('modules: a module registered by a registration.php that includes */registration.php is read (Mirakl\'s layout)', t, {
       has: ['**GET /V1/acme/multi-one**'],
     });
+    check('modules: a module its registration.php registers deeper than two levels below (__DIR__ . \'/src/Acme/Deep\') is read (was: missed)', t, {
+      has: ['**GET /V1/acme/deep**'],
+    });
     check('modules: an unregistered copy of a module and a dev/tests file are not read — Magento never reads them (was: every etc/ file of the tree)', t, {
       hasNot: ['/V1/acme/unregistered', '/V1/acme/devtests'],
     });
@@ -256,13 +259,25 @@ async function main() {
     });
     check('module_structure: the module\'s README.md is included (as on main)', t, { has: ['## README.md', 'installed through a composer path repository'] });
     t = await c.call('magento_module_structure', { moduleName: 'Acme_Base' });
-    check('module_structure: load position counts enabled modules only (was: config.php index, e.g. "461 of 445")', t, { has: ['enabled, load position 1 of 7'] });
+    check('module_structure: load position counts enabled modules only (was: config.php index, e.g. "461 of 445")', t, { has: ['enabled, load position 1 of 8'] });
     t = await c.call('magento_module_structure', { moduleName: 'Acme_Unregistered' });
     check('module_structure: a module listed in config.php without a registration is reported as not registered', t, { has: ['No registered module has this name'] });
     t = await c.call('magento_batch', { queries: [{ tool: 'magento_module_structure', args: { moduleName: 'Acme_Weird' } }] });
     check('batch: module_structure is compact — counts per directory, no file list (the 40k cap)', t, { has: ['**Model/** (130)'], hasNot: ['Model/Part/Part001.php'] });
     t = await c.call('magento_find_plugin', { targetClass: 'Acme\\Base\\Model\\NoPlugins' });
     check('find_plugin: no registrations → says so instead of an empty answer', t, { has: ['No plugin is registered on `Acme\\Base\\Model\\NoPlugins`'] });
+    const regDir = mkdtempSync(path.join(os.tmpdir(), 'magector-reg-'));
+    try {
+      const reg = path.join(regDir, 'registration.php');
+      writeFileSync(reg, "<?php\n\\Magento\\Framework\\Component\\ComponentRegistrar::register(\\Magento\\Framework\\Component\\ComponentRegistrar::MODULE, 'Acme_A', __DIR__ . '/src/Acme/A/');\nComponentRegistrar::register(ComponentRegistrar::MODULE, \"Acme_B\", __DIR__ . \"/lib/B\");\nComponentRegistrar::register(ComponentRegistrar::MODULE, 'Acme_C', __DIR__);\nComponentRegistrar::register(ComponentRegistrar::MODULE, 'Acme_D', __DIR__ . '/../escape');\nComponentRegistrar::register(ComponentRegistrar::THEME, 'frontend/Acme/t', __DIR__ . '/theme');\n");
+      ok('modules: registeredSubdirs reads the __DIR__ sub-paths of MODULE registrations (FQCN or imported, either quote; not plain __DIR__, .., themes)',
+        JSON.stringify(registeredSubdirs(reg)) === JSON.stringify(['src/Acme/A', 'lib/B']), JSON.stringify(registeredSubdirs(reg)));
+      ok('modules: registeredSubdirs of a missing file is empty', registeredSubdirs(path.join(regDir, 'none.php')).length === 0);
+    } finally {
+      rmSync(regDir, { recursive: true, force: true });
+    }
+    t = await c.call('magento_module_structure', { moduleName: 'Acme_Deep' });
+    check('modules: the deep-registered module is where its registration points', t, { has: ['## Module Acme_Deep — `vendor/acme/deep/src/Acme/Deep`'] });
     t = await c.call('magento_module_structure', { moduleName: 'Acme_MultiOne' });
     check('modules: the nested module is where its registration.php is', t, { has: ['## Module Acme_MultiOne — `vendor/acme/multi/One`'] });
 

@@ -25,6 +25,7 @@ import { npmInvocation } from '../src/npm-cli.js';
 import { resolveIndexRoot } from '../src/index-root.js';
 import { clientOutputTail, CLIENT_OUTPUT_LIMIT, TRUNCATED_PREFIX } from '../src/tool-output.js';
 import { isClassCandidate } from '../src/find-class-filter.js';
+import { runGrep, incompleteNote } from '../src/grep-run.js';
 import { mcpServerEnv } from '../src/init.js';
 import { serializeScan, deserializeScan, checkSnapshot, loadSnapshot, writeSnapshot, snapshotPathFor, scanLockPathFor, acquireScanLock, releaseScanLock, scanLockHolder, waitForScanLock, fileStampOf, SNAPSHOT_FORMAT } from '../src/php-scan-snapshot.js';
 import { spawn as spawnChild } from 'child_process';
@@ -4687,6 +4688,38 @@ function testServeIdlePolicy() {
   assert([...INDEX_USE_COMMANDS].every(c => !LIGHT_SERVE_COMMANDS.has(c)), 'an index use is never a light command');
 }
 
+// ─── runGrep: a timeout / error is not "no matches" ─────────────────
+function testRunGrep() {
+  console.log('\n── runGrep (incomplete results) ──');
+  const fail = (props) => () => { const e = new Error(props.message || 'Command failed'); Object.assign(e, props); throw e; };
+  const opts = { cwd: '/', timeoutMs: 30000, maxBuffer: 1024 };
+  let r = runGrep(['x'], opts, () => 'a.php:1:x\nb.php:2:x\n');
+  assert(r.lines.length === 2 && r.incomplete === null, 'runGrep: matches, complete');
+  r = runGrep(['x'], opts, fail({ status: 1, stdout: '' }));
+  assert(r.lines.length === 0 && r.incomplete === null, 'runGrep: exit 1 = no match, a complete answer');
+  r = runGrep(['x'], opts, fail({ killed: true, signal: 'SIGTERM', stdout: 'a.php:1:x\n' }));
+  assert(r.lines.length === 1 && r.incomplete === 'grep timed out after 30s', 'runGrep: a killed grep is incomplete, keeps what it found (was: read as the answer)', JSON.stringify(r));
+  r = runGrep(['x'], opts, fail({ code: 'ENOBUFS', stdout: '' }));
+  assert(r.incomplete === 'grep output exceeded the buffer', 'runGrep: output cap is incomplete');
+  r = runGrep(['('], opts, fail({ status: 2, stdout: '', stderr: 'grep: Unmatched ( or \\(\n' }));
+  assert(/^grep reported an error \(exit 2\): grep: Unmatched/.test(r.incomplete || ''), 'runGrep: exit 2 carries grep\'s message', r.incomplete);
+  assertEq(incompleteNote(null, 0), '', 'incompleteNote: nothing for a complete answer');
+  assertIncludes(incompleteNote('grep timed out after 30s', 0), 'absence is not proven', 'incompleteNote: says 0 is not "no match"');
+  const dir = path.join(os.tmpdir(), `magector-grep-${process.pid}`);
+  mkdirSync(dir, { recursive: true });
+  try {
+    writeFileSync(path.join(dir, 'a.php'), '<?php // needle\n');
+    r = runGrep(['-rn', '-E', '--', 'needle', '.'], { cwd: dir, timeoutMs: 10000, maxBuffer: 1024 * 1024 });
+    assert(r.lines.length === 1 && r.incomplete === null, 'runGrep: real grep, one match');
+    r = runGrep(['-rn', '-E', '--', 'absent', '.'], { cwd: dir, timeoutMs: 10000, maxBuffer: 1024 * 1024 });
+    assert(r.lines.length === 0 && r.incomplete === null, 'runGrep: real grep, no match is complete');
+    r = runGrep(['-rn', '-E', '--', '(', '.'], { cwd: dir, timeoutMs: 10000, maxBuffer: 1024 * 1024 });
+    assert(r.incomplete !== null, 'runGrep: real grep, a bad regex is reported', JSON.stringify(r));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   console.log('╔═══════════════════════════════════════════════════════════╗');
   console.log('║            MAGECTOR UNIT TESTS                          ║');
@@ -4757,6 +4790,7 @@ async function main() {
   await testGrepFilesOnly();
   await testReadMethodNameHint();
   testClientOutputTail();
+  testRunGrep();
   await testGitDiffHelpers();
   testResolveIndexRoot();
   testHasNullGuard();

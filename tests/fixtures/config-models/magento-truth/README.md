@@ -11,3 +11,8 @@ done
 ```
 
 Regenerate after changing the fixture; `tests/config-models.test.js` compares Magector with these files.
+
+The `/V1/acme/deep` route of `webapi.json` (module `Acme_Deep`, registered as `__DIR__ . '/src/Acme/Deep'`) was
+added by hand, without a Magento container: `ComponentRegistrar::register()` takes the path as given,
+so the readers see the module there. Regenerate all four files with the command above when a container
+is at hand.

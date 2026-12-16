@@ -44,5 +44,14 @@
                 "anonymous"
             ]
         }
+    },
+    "/V1/acme/deep": {
+        "GET": {
+            "class": "Acme\\Deep\\Api\\DeepInterface",
+            "method": "get",
+            "resources": [
+                "anonymous"
+            ]
+        }
     }
 }
