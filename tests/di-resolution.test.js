@@ -177,6 +177,11 @@ async function main() {
       ],
       hasNot: ['afterOpen()` **[does not run'],
     });
+    t = await client.call('magento_find_plugin', { targetClass: 'Acme\\Core\\Model\\Manager' });
+    check('find_plugin: a method only the preference subclass declares runs — plugin on the requested type (inherited) and on the subclass (was: "does not run: no method")', t, {
+      has: ['**manager_plugin**', '**edit_manager_plugin**', 'no `vanished()` method on the class or its parents'],
+      hasNot: ['beforeUpdateByEdit()` **[does not run'],
+    });
     t = await client.call('magento_find_plugin', { targetClass: 'Acme\\Core\\Model\\FinalService' });
     check('find_plugin: final class', t, { has: ['No plugin on this class runs:** the class is final'] });
     t = await client.call('magento_find_plugin', { targetClass: 'Acme\\Core\\Model\\NoIntercept' });

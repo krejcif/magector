@@ -10,5 +10,6 @@ return [
         'Acme_Edge' => 1,
         'Acme_MultiOne' => 1,
         'Acme_Linked' => 1,
+        'Acme_Deep' => 1,
     ],
 ];

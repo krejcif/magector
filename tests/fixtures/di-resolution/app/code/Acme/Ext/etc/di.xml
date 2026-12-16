@@ -25,4 +25,13 @@
     <type name="Acme\Core\Model\AbstractSource">
         <plugin name="abstract_source_plugin" type="Acme\Ext\Plugin\SourcePlugin"/>
     </type>
+    <!-- a preference to a subclass that declares a method of its own: plugins on the requested type
+         (inherited) and on the subclass both run on it -->
+    <preference for="Acme\Core\Model\Manager" type="Acme\Ext\Model\EditManager"/>
+    <type name="Acme\Core\Model\Manager">
+        <plugin name="manager_plugin" type="Acme\Ext\Plugin\ManagerPlugin"/>
+    </type>
+    <type name="Acme\Ext\Model\EditManager">
+        <plugin name="edit_manager_plugin" type="Acme\Ext\Plugin\ManagerPlugin"/>
+    </type>
 </config>

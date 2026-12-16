@@ -35,6 +35,23 @@ const DEFAULT_REGISTRATION_GLOBS = [
   'lib/internal/*/*/registration.php', 'lib/internal/*/*/*/registration.php', 'setup/src/*/*/registration.php',
 ];
 export const MODULE_XML_IGNORE = ['**/dev/tests/**', '**/Test/**', '**/node_modules/**'];
+
+/**
+ * Module directories a registration.php registers below itself: the `__DIR__ . '/sub/dir'` paths of
+ * its ComponentRegistrar::register(ComponentRegistrar::MODULE, …) calls (relative, no leading slash).
+ * A plain `__DIR__` (the module is the registration's directory) yields nothing.
+ */
+export function registeredSubdirs(registrationFile) {
+  let src;
+  try { src = readFileSync(registrationFile, 'utf-8'); } catch { return []; }
+  const out = [];
+  const re = /register\s*\(\s*(?:\\?Magento\\Framework\\Component\\)?ComponentRegistrar::MODULE\s*,\s*['"][^'"]+['"]\s*,\s*__DIR__\s*\.\s*['"]\/([^'"]+)['"]/g;
+  for (const m of src.matchAll(re)) {
+    const sub = m[1].replace(/\/+$/, '');
+    if (sub && !sub.split('/').includes('..')) out.push(sub);
+  }
+  return out;
+}
 /**
  * etc/module.xml of every registered module ({ moduleXmls, installed }): registration.php files composer autoloads
  * (vendor/composer/autoload_files.php) and those app/etc/registration_globlist.php names — what
@@ -67,6 +84,11 @@ export async function discoverModules(root) {
   const candidates = new Set();
   for (const d of dirs) {
     candidates.add(`${d}/etc/module.xml`);
+    // The registered path itself: register(MODULE, 'Vendor_Module', __DIR__ . '/src/Vendor/Module')
+    // puts the module any depth below the registration.php
+    for (const sub of registeredSubdirs(path.join(root, d, 'registration.php'))) {
+      candidates.add(path.posix.normalize(`${d}/${sub}/etc/module.xml`));
+    }
     const walk = (rel, depth) => {
       if (depth > 2) return;
       let entries;
