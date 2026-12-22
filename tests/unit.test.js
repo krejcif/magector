@@ -26,6 +26,7 @@ import { resolveIndexRoot } from '../src/index-root.js';
 import { clientOutputTail, CLIENT_OUTPUT_LIMIT, TRUNCATED_PREFIX } from '../src/tool-output.js';
 import { isClassCandidate } from '../src/find-class-filter.js';
 import { runGrep, incompleteNote } from '../src/grep-run.js';
+import { expandIncludePattern } from '../src/magento-grep.js';
 import { mcpServerEnv } from '../src/init.js';
 import { serializeScan, deserializeScan, checkSnapshot, loadSnapshot, writeSnapshot, snapshotPathFor, scanLockPathFor, acquireScanLock, releaseScanLock, scanLockHolder, waitForScanLock, fileStampOf, SNAPSHOT_FORMAT } from '../src/php-scan-snapshot.js';
 import { spawn as spawnChild } from 'child_process';
@@ -4909,37 +4910,7 @@ function testEnrichChainRegex() {
 function testExpandIncludePattern() {
   console.log('\n── expandIncludePattern ──');
 
-  // Re-implement the function from mcp-server.js (not exported)
-  function expandIncludePattern(include) {
-    const parts = [];
-    let depth = 0, current = '';
-    for (const ch of include) {
-      if (ch === '{') depth++;
-      if (ch === '}') depth--;
-      if (ch === ',' && depth === 0) {
-        parts.push(current.trim());
-        current = '';
-      } else {
-        current += ch;
-      }
-    }
-    if (current.trim()) parts.push(current.trim());
-    const patterns = [];
-    const braceRegex = /^(.*?)\{([^}]+)\}(.*)$/;
-    for (const part of parts) {
-      const m = part.match(braceRegex);
-      if (m) {
-        for (const alt of m[2].split(',').map(a => a.trim())) {
-          patterns.push(m[1] + alt + m[3]);
-        }
-      } else {
-        patterns.push(part);
-      }
-    }
-    return patterns;
-  }
 
-  // Simple pattern — no braces
   const r1 = expandIncludePattern('*.php');
   assertEq(r1.length, 1, 'expand: simple pattern returns 1');
   assertEq(r1[0], '*.php', 'expand: simple pattern unchanged');

@@ -17,7 +17,7 @@ import { fileURLToPath } from 'url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CACHE_TTL = 3600000; // 1 hour
 const REGISTRY_TIMEOUT = 3000; // 3 seconds
-const SKIP_COMMANDS = new Set(['help', '--help', '-h', 'mcp', undefined]);
+const SKIP_COMMANDS = new Set(['help', '--help', '-h', 'mcp', 'call', undefined]);
 
 /**
  * Read current package version.

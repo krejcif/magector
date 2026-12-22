@@ -33,6 +33,7 @@ Usage:
   npx magector search <query>    Search indexed code
   npx magector describe [path]   Generate LLM descriptions for di.xml files
   npx magector mcp               Start MCP server (for Claude Code / Cursor)
+  npx magector call <tool> '<json>'  Call one MCP tool and print its answer
   npx magector stats             Show index statistics
   npx magector snapshot save <file> [path]   Index, read the PHP scan, write both to one archive
   npx magector snapshot load <file> [path]   Restore an archive into [path]/.magector
@@ -413,6 +414,12 @@ async function main() {
     case 'mcp':
       await import('./mcp-server.js');
       break;
+
+    case 'call': {
+      const { callTool } = await import('./call.js');
+      process.exitCode = await callTool(args.slice(1), __cliPkg.version);
+      break;
+    }
 
     case 'describe':
       await runDescribe(args[1]);

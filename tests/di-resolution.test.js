@@ -132,6 +132,8 @@ async function main() {
       has: ['declaration in `Acme_Off` is ignored — module disabled'],
     });
     check('find_plugin: area of etc/webapi_rest/di.xml', t, { has: ['**rest_only** → `Acme\\Core\\Plugin\\RestOnly` [webapi_rest]'] });
+    check('find_plugin: a plugin with one plain declaration is in the effective state too', t, { has: ['- **rest_only** [webapi_rest]: `Acme\\Core\\Plugin\\RestOnly` — active'] });
+    check('find_plugin: the effective state comes before the declarations', t.slice(0, t.indexOf('### DI Plugin Registrations')), { has: ['### Effective state'] });
     check('find_plugin: commented-out declaration is ignored', t, { hasNot: ['commented_out_plugin'] });
 
     t = await client.call('magento_find_plugin', { targetClass: 'Acme\\Core\\Model\\Late' });

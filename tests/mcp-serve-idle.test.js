@@ -38,8 +38,8 @@ if (cmd === 'stats') { console.log('Total vectors: 10'); process.exit(0); }
 if (cmd === 'search') { console.log('[]'); process.exit(0); }
 const reply = (req) => {
   const id = req.id === undefined ? {} : { id: req.id };
-  if (req.command === 'grep' && req.files_only) return { ok: true, data: { files: ['fake-' + req.pattern + '.xml'], total: 1 }, ...id };
-  if (req.command === 'grep') return { ok: true, data: { matches: [{ file: 'fake.php', line: 1, text: req.pattern }], total: 1 }, ...id };
+  if (req.command === 'grep' && req.files_only) return { ok: true, data: { files: ['fake-' + req.pattern + '.xml'], total: 1, truncated: false }, ...id };
+  if (req.command === 'grep') return { ok: true, data: { matches: [{ file: 'fake.php', line: 1, text: req.pattern }], total: 1, files_total: 1, truncated: false }, ...id };
   if (req.command === 'search') return { ok: true, data: [hit(req.query)], ...id };
   if (req.command === 'stats') return { ok: true, data: { vectors: 10 }, ...id };
   return { ok: true, data: null, ...id };

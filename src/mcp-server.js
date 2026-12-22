@@ -53,7 +53,10 @@ import { walkPhpFiles, buildPhpScan as buildPhpScanData, scanPhpFile as scanPhpF
 import { extractJson } from './cli-json.js';
 import { resolveIndexRoot } from './index-root.js';
 import { isClassCandidate } from './find-class-filter.js';
-import { runGrep, incompleteNote } from './grep-run.js';
+import { grepAnswer } from './magento-grep.js';
+import { readAtRef } from './git-ref.js';
+import { parseExtraRoots, pickRoot } from './extra-roots.js';
+import { rotateLog, answerStats } from './tool-log.js';
 import { loadSnapshot, writeSnapshot, acquireScanLock, releaseScanLock, scanLockHolder, waitForScanLock } from './php-scan-snapshot.js';
 import { createRequire } from 'module';
 const __pkg = createRequire(import.meta.url)('../package.json');
@@ -175,6 +178,10 @@ function logToFile(level, message) {
   }
 }
 
+// One rotated generation (magector.log.1); MAGECTOR_LOG_MAX_MB=0 keeps a single growing file
+const LOG_MAX_MB = Number(process.env.MAGECTOR_LOG_MAX_MB ?? 10);
+rotateLog(LOG_PATH, (Number.isFinite(LOG_MAX_MB) && LOG_MAX_MB > 0 ? LOG_MAX_MB : 0) * 1024 * 1024);
+
 // Initialize log on startup — append to preserve history across MCP restarts
 try { appendFileSync(LOG_PATH, `\n[${new Date().toISOString()}] [INFO] ════ Magector MCP server starting ════\n`); } catch {}
 
@@ -184,7 +191,7 @@ logToFile('INFO', `Config: MAGECTOR_DB=${config.dbPath}`);
 logToFile('INFO', `Config: watchInterval=${config.watchInterval}s`);
 try { logToFile('INFO', `Config: rustBinary=${config.rustBinary}`); } catch (e) { logToFile('ERR', `Config: rustBinary resolution failed: ${e.message}`); }
 try { logToFile('INFO', `Config: modelCache=${config.modelCache}`); } catch (e) { logToFile('ERR', `Config: modelCache resolution failed: ${e.message}`); }
-logToFile('INFO', `Config: PID=${process.pid}`);
+logToFile('INFO', `Config: PID=${process.pid}${process.env.MAGECTOR_ROLE ? ` role=${process.env.MAGECTOR_ROLE}` : ''}`);
 
 // ─── Rust Core Integration ──────────────────────────────────────
 
@@ -257,43 +264,12 @@ function safeRelPath(root, rel) {
   return r === '' ? '.' : r;
 }
 
-/**
- * Expand brace patterns in include globs for GNU grep compatibility.
- * GNU grep --include does NOT support brace expansion (that's a shell feature).
- * Transforms "*.{php,xml,graphqls}" → ["*.php", "*.xml", "*.graphqls"]
- * Also handles comma-separated patterns: "*.php, *.xml" → ["*.php", "*.xml"]
- * And mixed: "*.{php,xml}, *.phtml" → ["*.php", "*.xml", "*.phtml"]
- */
-function expandIncludePattern(include) {
-  // Split on commas NOT inside braces
-  const parts = [];
-  let depth = 0, current = '';
-  for (const ch of include) {
-    if (ch === '{') depth++;
-    if (ch === '}') depth--;
-    if (ch === ',' && depth === 0) {
-      parts.push(current.trim());
-      current = '';
-    } else {
-      current += ch;
-    }
-  }
-  if (current.trim()) parts.push(current.trim());
-  // Expand brace patterns in each part
-  const patterns = [];
-  const braceRegex = /^(.*?)\{([^}]+)\}(.*)$/;
-  for (const part of parts) {
-    const m = part.match(braceRegex);
-    if (m) {
-      for (const alt of m[2].split(',').map(a => a.trim())) {
-        patterns.push(m[1] + alt + m[3]);
-      }
-    } else {
-      patterns.push(part);
-    }
-  }
-  return patterns;
-}
+// MAGECTOR_ROLE=client: this instance only joins a primary that runs elsewhere (a service, another
+// session). It never becomes the primary, so it neither starts serve nor stops the one it uses.
+const CLIENT_ONLY = process.env.MAGECTOR_ROLE === 'client';
+
+/** Roots magento_read / magento_grep may read besides MAGENTO_ROOT, by name. */
+const EXTRA_ROOTS = parseExtraRoots(process.env.MAGECTOR_EXTRA_ROOTS);
 
 const OWN_LOCK_RECORD = `${process.pid}\n${PROCESS_SCOPE}`;
 let lockHeartbeat = null;
@@ -318,6 +294,7 @@ function startLockHeartbeat() {
  * Also writes lock state to data.db when serve becomes available.
  */
 function tryAcquirePrimaryLock() {
+  if (CLIENT_ONLY) return false;
   const acquired = acquirePrimaryLock();
   if (acquired) startLockHeartbeat();
   return acquired;
@@ -1259,7 +1236,11 @@ function tryConnectSocket() {
           // A reply to a request that already timed out carries its tag: never another request's answer
           // (a proxy of a magector before 2.22 sends no tag)
           if (resp.tag !== undefined && resp.tag !== currentTag) return;
-          if (pendingResolve) { pendingResolve(resp); pendingResolve = null; }
+          // Cleared before the call: resolving sends the next queued query, which sets its own
+          // pendingResolve — clearing after it dropped that one, and the query waited out its timeout.
+          const done = pendingResolve;
+          pendingResolve = null;
+          if (done) done(resp);
         } catch {}
       });
 
@@ -1866,6 +1847,11 @@ function readFullMethodBody(filePath, methodName, maxLines = 60) {
   const absPath = filePath.startsWith('/') ? filePath : path.join(config.magentoRoot, filePath);
   let content;
   try { content = readFileSync(absPath, 'utf-8'); } catch { return null; }
+  return methodBodyOf(content, methodName, maxLines);
+}
+
+/** The complete method `methodName` in PHP source `content`, or null. */
+function methodBodyOf(content, methodName, maxLines = 60) {
   const lines = content.split('\n');
   for (let i = 0; i < lines.length; i++) {
     if (lines[i].includes(`function ${methodName}(`)) {
@@ -2942,7 +2928,21 @@ function ambiguityText(ambiguous, idx, what) {
  * Returns summary lines for plugins that are declared more than once, disabled, or come from a
  * disabled module.
  */
-async function pluginEffectiveSummary(root, className) {
+/** Plugin code the semantic index ranks close to the class / method — similar, not resolved. '' without results. */
+async function similarPluginCode(targetClass, targetMethod, limit) {
+  let query = 'plugin interceptor';
+  if (targetClass) query += ` ${targetClass}`;
+  if (targetMethod) query += ` ${targetMethod} before after around`;
+  const raw = await rustSearchAsync(query, 30);
+  let results = raw.map(normalizeResult).filter(r =>
+    r.isPlugin || r.path?.includes('/Plugin/') || r.path?.includes('di.xml')
+  );
+  results = rerank(results, { isPlugin: true, pathContains: ['/Plugin/', 'di.xml'] }).slice(0, limit)
+    .map(r => (r.path ? { ...r, diArea: areaFromPath(r.path) } : r));
+  return results.length || !targetClass ? formatSearchResults(results) : '';
+}
+
+async function pluginEffectiveSummary(root, className, { all = false } = {}) {
   const model = await getDiModel(root);
   const idx = await getModuleIndex(root);
   const ancestorsOf = await getAncestorResolver(root);
@@ -2976,7 +2976,8 @@ async function pluginEffectiveSummary(root, className) {
         state.ordered.push(...m.ordered);
       }
       const interesting = decls.length > 1 || state.disabled || state.disabledModule.length || state.ambiguous.length;
-      if (!interesting || !state.ordered.length) continue;
+      // `all`: also the plugins with one plain declaration — else only where merging changes something
+      if ((!interesting && !all) || !state.ordered.length) continue;
       const summary = `${state.instance || '(no type)'}|${state.disabled}`;
       if (area !== 'global' && summary === prev) continue;
       prev = area === 'global' ? summary : prev;
@@ -5808,6 +5809,18 @@ Pick the tool by the question:
 - Several questions at once: magento_batch (one round trip).
 magento_search works best for Magento core and well-known vendors; for project-specific code prefer the structural finders above, and magento_grep for exact names.`;
 
+/** The `root` argument of magento_read / magento_grep — offered only when MAGECTOR_EXTRA_ROOTS names some. */
+function extraRootProperty() {
+  if (!EXTRA_ROOTS.size) return {};
+  return {
+    root: {
+      type: 'string',
+      enum: [...EXTRA_ROOTS.keys()],
+      description: 'Read another configured Magento tree instead of the indexed one'
+    }
+  };
+}
+
 const server = new Server(
   {
     name: 'magector',
@@ -5964,7 +5977,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     },
     {
       name: 'magento_find_plugin',
-      description: 'Find Magento plugins (interceptors) that modify class behavior via before/after/around methods. Locates Plugin classes and di.xml interceptor declarations. See also: magento_find_class (target class details), magento_find_method (intercepted method), magento_find_config with configType=di.',
+      description: 'Find Magento plugins (interceptors) that modify class behavior via before/after/around methods. Answers first which plugins are active on the class (declarations merged as Magento merges them, disabled modules left out), then every di.xml declaration with the plugin methods. See also: magento_find_class (target class details), magento_find_method (intercepted method), magento_find_config with configType=di.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -5975,6 +5988,11 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           targetMethod: {
             type: 'string',
             description: 'Specific method being intercepted. Examples: "save", "getList", "getById", "getHtml", "dispatch"'
+          },
+          includeSimilar: {
+            type: 'boolean',
+            description: 'Also list plugin code that is only semantically similar to targetClass (default: false; without targetClass it is always listed)',
+            default: false
           }
         }
       }
@@ -6526,7 +6544,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     },
     {
       name: 'magento_grep',
-      description: 'Exact text search (grep) across Magento PHP/XML/JS files. Unlike magento_search (semantic/vector), this finds EVERY occurrence of a literal string or regex pattern. Use for: finding all call sites of a method, all usages of a class name, all config references. Returns file:line:content for each match.',
+      description: 'Exact text search (grep) across Magento PHP/XML/JS files. Unlike magento_search (semantic/vector), this finds EVERY occurrence of a literal string or regex pattern. Use for: finding all call sites of a method, all usages of a class name, all config references. Returns file:line:content for each match and the total number of matches. With `ref` it searches a git branch or tag.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -6540,8 +6558,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           },
           include: {
             type: 'string',
-            description: 'File glob pattern to include. Default: "*.php". Examples: "*.xml", "*.{php,xml}", "*.js", "*.phtml"',
-            default: '*.php'
+            description: 'File glob pattern to include. Default: "*.{php,xml,graphqls,phtml}". Examples: "*.php", "di.xml", "*.{php,xml}", "*.js"',
+            default: '*.{php,xml,graphqls,phtml}'
           },
           ignoreCase: {
             type: 'boolean',
@@ -6550,7 +6568,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           },
           maxResults: {
             type: 'number',
-            description: 'Maximum number of matches to return (default: 50, max: 200)',
+            description: 'Maximum number of matches to list, context lines not counted (default: 50, max: 200). The answer always states the total and says when it lists only a part.',
             default: 50
           },
           context: {
@@ -6562,6 +6580,16 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
             type: 'boolean',
             description: 'Return only file paths (like grep -l). No content, no context. Use for discovery: first find which files match, then batch-read them with magento_read. Dramatically reduces tokens when pattern matches many files.',
             default: false
+          },
+          excludeTests: {
+            type: 'boolean',
+            description: 'Skip Test/, Tests/, test/ and tests/ directories (default: false)',
+            default: false
+          },
+          ...extraRootProperty(),
+          ref: {
+            type: 'string',
+            description: 'Read the code at this git branch, tag or commit instead of the working tree — of the repository that holds `path` (the project, or a module checked out under vendor/). Nothing is fetched. Examples: "origin/master", "v3.3.5"'
           }
         },
         required: ['pattern']
@@ -6692,6 +6720,11 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           methodName: {
             type: 'string',
             description: 'Extract only this method from the file (uses brace-counting). Returns the complete method body with line numbers. Much more token-efficient than reading the whole file. Example: "execute"'
+          },
+          ...extraRootProperty(),
+          ref: {
+            type: 'string',
+            description: 'Read the code at this git branch, tag or commit instead of the working tree — of the repository that holds `path` (the project, or a module checked out under vendor/). Nothing is fetched. Examples: "origin/master", "v3.3.5"'
           }
         },
         required: ['path']
@@ -6755,6 +6788,36 @@ function getReindexWarning() {
   return null;
 }
 
+/** magento_grep on the root the call names, for the standalone tool and magento_batch. */
+async function magentoGrep(a, limits) {
+  const { root, error } = pickRoot(a.root, config.magentoRoot, EXTRA_ROOTS);
+  if (error) return { text: error, isError: true };
+  const searchPath = safeRelPath(root, a.path || '.');
+  if (!searchPath) {
+    logToFile('WARN', `grep: rejected path traversal attempt: "${a.path}"`);
+    return { text: `Path escapes project root: ${a.path}`, isError: true };
+  }
+  return grepAnswer(a, { root, path: searchPath, queryFn: currentServeQueryFn(), log: logToFile, ...limits });
+}
+
+/** The file a magento_read call names: { content } or { error }. */
+function readSource(a) {
+  const { root, error } = pickRoot(a.root, config.magentoRoot, EXTRA_ROOTS);
+  if (error) return { error };
+  const filePath = safePath(root, a.path);
+  if (!filePath) {
+    logToFile('WARN', `read: rejected path traversal attempt: "${a.path}"`);
+    return { error: `Path escapes project root: ${a.path}` };
+  }
+  if (a.ref) return readAtRef(root, safeRelPath(root, a.path), a.ref);
+  try {
+    return { content: readFileSync(filePath, 'utf-8') };
+  } catch (err) {
+    logToFile('WARN', `read: file not found: ${a.path} (${err.code || err.message})`);
+    return { error: `File not found: ${a.path}` };
+  }
+}
+
 const _callToolHandler = async (request) => {
   const { name, arguments: args } = request.params;
   const reqStart = Date.now();
@@ -6778,6 +6841,11 @@ const _callToolHandler = async (request) => {
     'magento_validate_config',
     // Structural answers from webapi.xml / schema.graphqls / crontab.xml / db_schema.xml, semantic only added
     'magento_find_api', 'magento_find_graphql', 'magento_find_cron', 'magento_find_db_schema'];
+  // A client starts nothing, so its warmup is only the attempt to join a primary (a few seconds without
+  // one). `magector call` is one request in a new process: "retry in a moment" would never help it.
+  if (CLIENT_ONLY && !indexFreeTools.includes(name)) {
+    for (let i = 0; warmupInProgress && i < 150; i++) await new Promise(r => setTimeout(r, 100));
+  }
   if (warmupInProgress && !indexFreeTools.includes(name)) {
     logToFile('REQ', `${name} → blocked (warmup: loading index)`);
     return {
@@ -7125,38 +7193,20 @@ const _callToolHandler = async (request) => {
       }
 
       case 'magento_find_plugin': {
-        let query = 'plugin interceptor';
-        if (args.targetClass) query += ` ${args.targetClass}`;
-        if (args.targetMethod) query += ` ${args.targetMethod} before after around`;
-
-        const raw = await rustSearchAsync(query, 30);
-        let results = raw.map(normalizeResult).filter(r =>
-          r.isPlugin || r.path?.includes('/Plugin/') || r.path?.includes('di.xml')
-        );
-        results = rerank(results, { isPlugin: true, pathContains: ['/Plugin/', 'di.xml'] });
-
-        // Enrich results with di.xml registration area (frontend/adminhtml/global)
-        const enrichedResults = results.slice(0, 15).map(r => {
-          if (!r.path) return r;
-          let diArea = 'global';
-          if (r.path.includes('/etc/adminhtml/')) diArea = 'adminhtml';
-          else if (r.path.includes('/etc/frontend/')) diArea = 'frontend';
-          else if (r.path.includes('/etc/graphql/')) diArea = 'graphql';
-          else if (r.path.includes('/etc/webapi_rest/')) diArea = 'webapi_rest';
-          else if (r.path.includes('/etc/webapi_soap/')) diArea = 'webapi_soap';
-          else if (r.path.includes('/etc/crontab/')) diArea = 'crontab';
-          return { ...r, diArea };
-        });
+        const wantSimilar = !args.targetClass || args.includeSimilar === true;
+        const similar = wantSimilar ? await similarPluginCode(args.targetClass, args.targetMethod, 15) : '';
 
         const { diRegistrations, virtualOf, classStatus } = args.targetClass
           ? await collectPluginRegistrations(args.targetClass, args.targetMethod)
           : { diRegistrations: [], virtualOf: null, classStatus: null };
 
-        // The semantic block ranks plugin code by similarity; only the DI sections below are resolved against targetClass.
-        // No semantic results (no index, or nothing ranked): no empty block — it only costs tokens
-        let text = enrichedResults.length || !args.targetClass
-          ? (args.targetClass ? '### Similar plugin code (semantic, not filtered by targetClass)\n' : '') + formatSearchResults(enrichedResults)
-          : '';
+        // What Magento really runs comes first, the declarations behind it after it, plugin code that is
+        // only similar (not resolved against targetClass) last and only when asked for.
+        let text = '';
+        if (args.targetClass && normalizeClassName(args.targetClass).includes('\\') && diRegistrations.length > 0) {
+          const eff = await pluginEffectiveSummary(config.magentoRoot, args.targetClass, { all: true });
+          if (eff) text += `### Effective state (merged by plugin name in module load order)\n${eff}`;
+        }
         const exactRegs = diRegistrations.filter(r => !r.isSubNamespace);
         const subNsRegs = diRegistrations.filter(r => r.isSubNamespace);
         if (diRegistrations.length > 0) {
@@ -7217,15 +7267,10 @@ const _callToolHandler = async (request) => {
           }
         }
 
-        if (args.targetClass && normalizeClassName(args.targetClass).includes('\\') && diRegistrations.length > 0) {
-          const eff = await pluginEffectiveSummary(config.magentoRoot, args.targetClass);
-          if (eff) {
-            text += `\n#### Effective state (merged by plugin name in module load order)\n${eff}`;
-          }
-        }
         if (!text.trim() && args.targetClass) {
           text = `### DI Plugin Registrations for ${args.targetClass} (0)\n_No plugin is registered on \`${normalizeClassName(args.targetClass)}\`, its parents or interfaces in any di.xml of any area._\n`;
         }
+        if (similar) text += args.targetClass ? `\n### Similar plugin code (semantic, not filtered by targetClass)\n${similar}` : similar;
 
         return { content: [{ type: 'text', text }] };
       }
@@ -8455,16 +8500,16 @@ const _callToolHandler = async (request) => {
                 break;
               }
               case 'magento_find_plugin': {
-                const qr = `plugin interceptor ${a.targetClass || ''} ${a.targetMethod || ''}`.trim();
-                const raw = await rustSearchAsync(qr, 30);
-                const res = raw.map(normalizeResult).filter(r =>
-                  r.magentoType === 'plugin' || r.path?.toLowerCase().includes('plugin')
-                );
-                text = formatSearchResults(res.slice(0, 3));
+                text = '';
+                if (!a.targetClass) text = await similarPluginCode(a.targetClass, a.targetMethod, 3);
                 // DI registrations + method bodies (compact: only targetMethod bodies)
                 if (a.targetClass) {
                   const { diRegistrations: regs, classStatus: cs } = await collectPluginRegistrations(a.targetClass, a.targetMethod);
-                  text += '\n\n### DI Registrations\n';
+                  if (regs.length && normalizeClassName(a.targetClass).includes('\\')) {
+                    const eff = await pluginEffectiveSummary(config.magentoRoot, a.targetClass, { all: true });
+                    if (eff) text += `### Effective state\n${eff}\n`;
+                  }
+                  text += '### DI Registrations\n';
                   if (cs && cs.interceptable === false) text += `> ⛔ No plugin on this class runs: ${cs.reason}.\n`;
                   const shown = new Set();
                   for (const reg of regs.slice(0, 12)) {
@@ -8482,6 +8527,7 @@ const _callToolHandler = async (request) => {
                     }
                   }
                   if (regs.length > 12) text += `- … ${regs.length - 12} more registrations — call magento_find_plugin for all of them\n`;
+                  if (a.includeSimilar === true) text += `\n### Similar plugin code (semantic, not filtered by targetClass)\n${await similarPluginCode(a.targetClass, a.targetMethod, 3)}`;
                 }
                 break;
               }
@@ -8609,19 +8655,11 @@ const _callToolHandler = async (request) => {
                 break;
               }
               case 'magento_read': {
-                const filePath = safePath(config.magentoRoot, a.path);
-                if (!filePath) {
-                  logToFile('WARN', `batch read: rejected path traversal attempt: "${a.path}"`);
-                  text = `Path escapes project root: ${a.path}`;
-                  break;
-                }
-                let fileContent;
-                try { fileContent = readFileSync(filePath, 'utf-8'); } catch {
-                  text = `File not found: ${a.path}`;
-                  break;
-                }
+                const src = readSource(a);
+                if (src.error) { text = src.error; break; }
+                const fileContent = src.content;
                 if (a.methodName) {
-                  const body = readFullMethodBody(filePath, a.methodName);
+                  const body = methodBodyOf(fileContent, a.methodName);
                   if (!body) { text = `Method ${a.methodName} not found in ${a.path}`; break; }
                   const fLines = fileContent.split('\n');
                   let mLine = 0;
@@ -8639,73 +8677,8 @@ const _callToolHandler = async (request) => {
                 break;
               }
               case 'magento_grep': {
-                const searchPath = safeRelPath(config.magentoRoot, a.path || '.');
-                if (!searchPath) {
-                  logToFile('WARN', `batch grep: rejected path traversal attempt: "${a.path}"`);
-                  text = `Path escapes project root: ${a.path}`;
-                  break;
-                }
-                const include = a.include || '*.php';
-                const maxRes = Math.min(a.maxResults || 30, 100);
-                const batchCtx = a.context !== undefined ? a.context : 4;
-                const batchFilesOnly = a.filesOnly || false;
-
-                // Try Rust serve grep first
-                const batchQueryFn = currentServeQueryFn();
-                let batchGrepDone = false;
-                if (batchQueryFn) {
-                  try {
-                    const bResp = await batchQueryFn('grep', {
-                      pattern: a.pattern,
-                      magento_root: config.magentoRoot,
-                      path: searchPath,
-                      include,
-                      context: batchCtx,
-                      max_results: maxRes,
-                      files_only: batchFilesOnly,
-                      ignore_case: a.ignoreCase || false
-                    }, 15000);
-                    if (bResp.ok && bResp.data) {
-                      const bMatches = bResp.data.matches || [];
-                      const bTotal = bResp.data.total || bMatches.length;
-                      if (batchFilesOnly) {
-                        text = `Files matching \`${a.pattern}\` (${bTotal}):\n`;
-                        // files_only answers with data.files (paths), not data.matches
-                        for (const f of bResp.data.files || bMatches) text += (f.file || f) + '\n';
-                      } else {
-                        text = `Found ${bTotal} matches${bTotal > maxRes ? ` (showing ${maxRes})` : ''}:\n`;
-                        for (const m of bMatches) {
-                          if (m.is_context) {
-                            text += `${m.file}-${m.line}-${m.text}\n`;
-                          } else {
-                            text += `${m.file}:${m.line}:${m.text}\n`;
-                          }
-                        }
-                      }
-                      batchGrepDone = true;
-                    }
-                  } catch (bErr) {
-                    logToFile('WARN', `batch grep: serve query failed, falling back to external grep: ${bErr.message}`);
-                  }
-                }
-
-                // Fallback: external GNU grep (cold-start path or serve error)
-                if (!batchGrepDone) {
-                  const gArgs = batchFilesOnly ? ['-rl', '-E'] : ['-rn', '-E'];
-                  if (a.ignoreCase) gArgs.push('-i');
-                  if (!batchFilesOnly && batchCtx > 0) gArgs.push('-C', String(batchCtx));
-                  for (const pat of expandIncludePattern(include)) gArgs.push('--include=' + pat);
-                  gArgs.push('--', a.pattern, searchPath);
-                  const { lines: gLines, incomplete } = runGrep(gArgs, { cwd: config.magentoRoot, timeoutMs: 15000, maxBuffer: 5 * 1024 * 1024 });
-                  if (incomplete) logToFile('WARN', `batch grep: incomplete result for pattern "${a.pattern}": ${incomplete}`);
-                  if (batchFilesOnly) {
-                    text = `Files matching \`${a.pattern}\` (${gLines.length}):\n`;
-                  } else {
-                    text = `Found ${gLines.length} matches${gLines.length > maxRes ? ` (showing ${maxRes})` : ''}:\n`;
-                  }
-                  text += incompleteNote(incomplete, gLines.length);
-                  for (const gl of gLines.slice(0, maxRes)) text += gl + '\n';
-                }
+                // Same implementation as the standalone tool, with a smaller share of the output
+                text = (await magentoGrep(a, { timeoutMs: 15000, defaultMax: 30, maxCap: 100, maxChars: 12000 })).text;
                 break;
               }
               case 'magento_ast_search': {
@@ -8769,85 +8742,8 @@ const _callToolHandler = async (request) => {
       }
 
       case 'magento_grep': {
-        const root = config.magentoRoot;
-        if (!root) return { content: [{ type: 'text', text: 'MAGENTO_ROOT not set.' }], isError: true };
-        const searchPath = safeRelPath(root, args.path || '.');
-        if (!searchPath) {
-          logToFile('WARN', `grep: rejected path traversal attempt: "${args.path}"`);
-          return { content: [{ type: 'text', text: `Path escapes project root: ${args.path}` }], isError: true };
-        }
-        const include = args.include || '*.php';
-        const maxResults = Math.min(args.maxResults || 50, 200);
-        const ctxLines = args.context !== undefined ? args.context : 4;
-        const filesOnly = args.filesOnly || false;
-        const grepStart = Date.now();
-
-        // Try Rust serve grep first
-        const queryFn = currentServeQueryFn();
-        let output = null;
-        if (queryFn) {
-          try {
-            const resp = await queryFn('grep', {
-              pattern: args.pattern,
-              magento_root: root,
-              path: searchPath,
-              include,
-              context: ctxLines,
-              max_results: maxResults,
-              files_only: filesOnly,
-              ignore_case: args.ignoreCase || false
-            }, 30000);
-            if (resp.ok && resp.data) {
-              const matches = resp.data.matches || [];
-              const total = resp.data.total || matches.length;
-              const grepElapsed = Date.now() - grepStart;
-              if (grepElapsed > 5000) logToFile('WARN', `grep: slow query "${args.pattern}" — ${total} matches in ${grepElapsed}ms`);
-
-              if (filesOnly) {
-                let text = `## grep (files only): \`${args.pattern}\`\nFound **${total}** file(s)${total > maxResults ? ` (showing first ${maxResults})` : ''}. Use magento_read with methodName to read specific methods.\n\n`;
-                // files_only answers with data.files (paths), not data.matches
-                for (const f of resp.data.files || matches) text += (f.file || f) + '\n';
-                return { content: [{ type: 'text', text }] };
-              } else {
-                let text = `## grep: \`${args.pattern}\`\nFound **${total}** matches${total > maxResults ? ` (showing first ${maxResults})` : ''}\n\n`;
-                for (const m of matches) {
-                  if (m.is_context) {
-                    text += `${m.file}-${m.line}-${m.text}\n`;
-                  } else {
-                    text += `${m.file}:${m.line}:${m.text}\n`;
-                  }
-                }
-                return { content: [{ type: 'text', text }] };
-              }
-            }
-          } catch (err) {
-            logToFile('WARN', `grep: serve query failed, falling back to external grep: ${err.message}`);
-          }
-        }
-
-        // Fallback: external GNU grep (cold-start path or serve error)
-        const grepArgs = filesOnly ? ['-rl', '-E'] : ['-rn', '-E'];
-        if (args.ignoreCase) grepArgs.push('-i');
-        if (!filesOnly && ctxLines > 0) grepArgs.push('-C', String(ctxLines));
-        for (const pat of expandIncludePattern(include)) {
-          grepArgs.push('--include=' + pat);
-        }
-        grepArgs.push('--', args.pattern, searchPath);
-        // exit 1 = no match (an answer); a timeout, the output cap or exit 2 = incomplete, said so
-        const { lines, incomplete } = runGrep(grepArgs, { cwd: root, timeoutMs: 30000, maxBuffer: 10 * 1024 * 1024 });
-        if (incomplete) logToFile('WARN', `grep: incomplete result for pattern "${args.pattern}": ${incomplete}`);
-        const grepElapsed = Date.now() - grepStart;
-        const total = lines.length;
-        if (grepElapsed > 5000) logToFile('WARN', `grep: slow query "${args.pattern}" — ${total} matches in ${grepElapsed}ms`);
-        const truncated = lines.slice(0, maxResults);
-        let text = filesOnly
-          ? `## grep (files only): \`${args.pattern}\`\nFound **${total}** file(s)${total > maxResults ? ` (showing first ${maxResults})` : ''}. Use magento_read with methodName to read specific methods.\n\n`
-          : `## grep: \`${args.pattern}\`\nFound **${total}** matches${total > maxResults ? ` (showing first ${maxResults})` : ''}\n\n`;
-        text += incompleteNote(incomplete, total);
-        for (const line of truncated) {
-          text += line + '\n';
-        }
-        return { content: [{ type: 'text', text }] };
+        const answer = await magentoGrep(args, { timeoutMs: 30000, defaultMax: 50, maxCap: 200, maxChars: 24000 });
+        return { content: [{ type: 'text', text: answer.text }], ...(answer.isError ? { isError: true } : {}) };
       }
 
       case 'magento_trace_api': {
@@ -8975,25 +8871,17 @@ const _callToolHandler = async (request) => {
       }
 
       case 'magento_read': {
-        const root = config.magentoRoot;
-        if (!root) return { content: [{ type: 'text', text: 'MAGENTO_ROOT not set.' }], isError: true };
-        const filePath = safePath(root, args.path);
-        if (!filePath) {
-          logToFile('WARN', `read: rejected path traversal attempt: "${args.path}"`);
-          return { content: [{ type: 'text', text: `Path escapes project root: ${args.path}` }], isError: true };
-        }
-        let content;
-        try { content = readFileSync(filePath, 'utf-8'); } catch (err) {
-          logToFile('WARN', `read: file not found: ${args.path} (${err.code || err.message})`);
-          return { content: [{ type: 'text', text: `File not found: ${args.path}` }], isError: true };
-        }
+        const src = readSource(args);
+        if (src.error) return { content: [{ type: 'text', text: src.error }], isError: true };
+        const content = src.content;
+        const shownPath = `${args.path}${args.root ? ` [${args.root}]` : ''}${args.ref ? ` @ ${args.ref}` : ''}`;
 
         // Method extraction mode: return only the specified method
         if (args.methodName) {
-          const body = readFullMethodBody(filePath, args.methodName);
+          const body = methodBodyOf(content, args.methodName);
           if (!body) {
             logToFile('WARN', `read: method "${args.methodName}" not found in ${args.path}`);
-            return { content: [{ type: 'text', text: `## ${args.path}\n\nMethod \`${args.methodName}\` not found in file.` }] };
+            return { content: [{ type: 'text', text: `## ${shownPath}\n\nMethod \`${args.methodName}\` not found in file.` }] };
           }
           // Find line number of the method
           const lines = content.split('\n');
@@ -9003,7 +8891,7 @@ const _callToolHandler = async (request) => {
           }
           const bodyLines = body.split('\n');
           const numbered = bodyLines.map((line, i) => `${methodLine + i}\t${line}`).join('\n');
-          return { content: [{ type: 'text', text: `## ${args.path}::${args.methodName}() (line ${methodLine})\n\n${numbered}` }] };
+          return { content: [{ type: 'text', text: `## ${shownPath}::${args.methodName}() (line ${methodLine})\n\n${numbered}` }] };
         }
 
         const allLines = content.split('\n');
@@ -9011,7 +8899,7 @@ const _callToolHandler = async (request) => {
         const end = args.endLine ? Math.min(args.endLine, allLines.length) : allLines.length;
         const sliced = allLines.slice(start, end);
         const numbered = sliced.map((line, i) => `${start + i + 1}\t${line}`).join('\n');
-        let text = `## ${args.path}`;
+        let text = `## ${shownPath}`;
         if (args.startLine || args.endLine) text += ` (lines ${start + 1}-${end})`;
         // Hint: large file read without method extraction wastes tokens
         if (!args.startLine && !args.endLine && allLines.length > 100) {
@@ -9128,8 +9016,6 @@ const _callToolHandler = async (request) => {
       isError: true
     };
   } finally {
-    const elapsed = Date.now() - reqStart;
-    logToFile('RES', `${name} completed (${elapsed}ms)`);
     // SONA: flush accumulated feedback signals to Rust core
     const signals = sessionTracker.flush();
     if (signals.length > 0 && serveProcess && serveReady) {
@@ -9835,6 +9721,18 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 });
 
 async function answerToolCall(request) {
+  const t0 = Date.now();
+  let result;
+  try {
+    result = await buildToolAnswer(request);
+    return result;
+  } finally {
+    const client = server.getClientVersion()?.name || 'unknown';
+    logToFile('RES', `${request.params?.name} completed (${Date.now() - t0}ms)${answerStats(result)} client=${client} pid=${process.pid}`);
+  }
+}
+
+async function buildToolAnswer(request) {
   const result = await _callToolHandler(request);
   if (CONFIG_AWARE_TOOLS.has(request.params?.name) && !result?.isError && result?.content?.[0]?.type === 'text') {
     // The notice is an addition: if it fails, the computed answer stands (review of #31)
@@ -10048,7 +9946,9 @@ async function main() {
     // Kill stale serve process if version mismatch (e.g., user upgraded Magector)
     // Only a serve of this PID namespace: another container's live primary keeps its serve and socket
     const staleVersion = readPidRecord(PID_PATH)?.ours ? getServePidVersion() : null;
-    if (staleVersion && staleVersion !== __pkg.version) {
+    if (CLIENT_ONLY && staleVersion && staleVersion !== __pkg.version) {
+      logToFile('WARN', `Serve process version ${staleVersion}, this client ${__pkg.version} (MAGECTOR_ROLE=client) — using it as it is; restart the primary to upgrade it`);
+    } else if (staleVersion && staleVersion !== __pkg.version) {
       logToFile('WARN', `Serve process version mismatch: ${staleVersion} vs ${__pkg.version} — killing stale process`);
       console.error(`Killing stale serve process (version ${staleVersion}, current ${__pkg.version})`);
       killStaleServeProcess();
@@ -10111,6 +10011,10 @@ function cleanup(reason) {
   isShuttingDown = true; // stop the exit handler from respawning serve during our own shutdown
   clearTimeout(serveIdleTimer);
   logToFile('INFO', `Cleanup: ${reason || 'exit'}`);
+  // Only what this instance started: a client (magector call, a session) must leave the PID files of
+  // the primary's serve and of an indexer run by another process in place.
+  const ownServePid = serveProcess?.pid;
+  const ownIndexer = !!(reindexProcess || toolIndexProcess);
   if (serveProcess) {
     logToFile('INFO', `Cleanup: killing serve process (PID ${serveProcess.pid})`);
     try { serveProcess.kill(); } catch {}
@@ -10137,8 +10041,8 @@ function cleanup(reason) {
     socketServer = null;
   }
   releasePrimaryLock();
-  removePidFile();
-  removeReindexPidFile();
+  if (ownServePid && readPidRecord(PID_PATH)?.pid === ownServePid) removePidFile();
+  if (ownIndexer) removeReindexPidFile();
 }
 
 process.on('exit', () => cleanup('process exit'));

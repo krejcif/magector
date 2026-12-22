@@ -17,6 +17,7 @@ export const TEST_FILES = [
   'tests/mcp-serve-start.test.js',
   'tests/mcp-serve-ids.test.js',
   'tests/mcp-serve-idle.test.js',
+  'tests/grep-client.test.js',
 ];
 
 function main() {

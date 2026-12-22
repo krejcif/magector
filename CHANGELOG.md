@@ -6,6 +6,27 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). Versions corresp
 
 ## [Unreleased]
 
+## [2.25.0] - 2026-12-22
+
+### Added
+- `magento_grep` and `magento_read` take `ref`: they read the code at a git branch, tag or commit of the repository that holds `path` — the project, or a module checked out under `vendor/`. An unknown ref, or a path the repository does not have at it, is an error, not an empty answer.
+- `magento_grep` and `magento_read` take `root`: another Magento tree named in `MAGECTOR_EXTRA_ROOTS`.
+- `magento_grep` takes `excludeTests`, which skips `Test/`, `Tests/`, `test/` and `tests/` directories.
+- `magector call <tool> '<json>'` calls one MCP tool from the shell and prints its answer.
+- `MAGECTOR_ROLE=client`: an instance that only joins a running primary. It never takes the primary role over and never stops a primary of another version.
+- `magector.log` moves to `magector.log.1` when it is larger than `MAGECTOR_LOG_MAX_MB` (default 10) at the start of an instance. `[RES]` lines carry the number of results, the answer size, the client name and the PID.
+
+### Changed
+- `magento_grep` without `include` searches `*.{php,xml,graphqls,phtml}` instead of `*.php`; an answer with no match names the file types it searched.
+- `magento_grep` counts `maxResults` in matches; context lines no longer use it up. The listed lines are limited by size as well (24,000 characters, 12,000 per grep in `magento_batch`).
+- `magento_find_plugin` with a `targetClass` starts with the effective state of every plugin on it (it used to list only the overridden and disabled ones, at the end) and no longer lists plugin code that is only semantically similar; `includeSimilar: true` adds it at the end. In `magento_batch` it shows the effective state too.
+
+### Fixed
+- `magento_grep` reported a cut answer as a complete one: "Found 50 matches" was the number of lines listed, context included, even with hundreds of matches. It now states the real totals and says how many it lists. The same for `filesOnly`.
+- When a secondary instance sent several queries at once, every query after the first waited 30 s and was then answered by a slower fallback: the reply to one query discarded the handler of the next.
+- An instance that exits no longer deletes `serve.pid` and `reindex.pid` of other processes. A closed session could remove the lock of a running indexer.
+- `magento_grep` without the Rust core: a match on a line that is not valid UTF-8 was reported as no match, and patterns with `\d` or `(?:…)` found nothing.
+
 ## [2.24.2] - 2026-12-16
 
 ### Fixed
