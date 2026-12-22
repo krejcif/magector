@@ -12,7 +12,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, st
 import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { grepAnswer, parseGrepRows, DEFAULT_GREP_INCLUDE } from '../src/magento-grep.js';
+import { grepAnswer, formatGrepAnswer, parseGrepRows, DEFAULT_GREP_INCLUDE } from '../src/magento-grep.js';
 import { readAtRef } from '../src/git-ref.js';
 import { parseExtraRoots, pickRoot } from '../src/extra-roots.js';
 import { rotateLog, answerStats } from '../src/tool-log.js';
@@ -109,6 +109,14 @@ async function main() {
     ok('the output limit lowers the number shown, not the total', /Found \*\*3\*\*.*showing the first 1\*\*/.test(a.text), a.text);
     a = await grepAnswer({ pattern: 'addItem', context: 3 }, { ...base, maxChars: 320 });
     ok('context gives way to matches at the output limit', (a.text.match(/:\d+:/g) || []).length === 3 && a.text.includes('context lines left out'), a.text);
+    // in every file order: the file with the context first and last
+    const row = (file, line, isContext) => ({ file, line, text: 'x'.repeat(20), isContext });
+    const block = [row('c.php', 1, true), row('c.php', 2, false), row('c.php', 3, true)];
+    const single = [row('a.php', 1, false), row('b.php', 1, false)];
+    for (const rows of [[...block, ...single], [...single, ...block]]) {
+      const t = formatGrepAnswer({ pattern: 'x', maxResults: 50, maxCap: 200 }, { rows, total: 3, filesTotal: 3, incomplete: null }, 100);
+      ok('… all three matches are listed, whatever the file order', (t.match(/:\d+:/g) || []).length === 3 && !t.includes('showing'), t);
+    }
     a = await grepAnswer({ pattern: 'needle', filesOnly: true, excludeTests: true }, { ...base, path: `${mod}/Test` });
     ok('a test directory asked for by path is searched', a.text.includes(`${mod}/Test/Unit/CartTest.php`), a.text);
     write(root, 'app/latin1.php', Buffer.from('<?php // p\u0159: latin-probe \xe9\n', 'latin1'));

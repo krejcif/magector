@@ -144,23 +144,37 @@ export function formatGrepAnswer(q, res, maxChars) {
     text += incompleteNote(res.incomplete, res.filesTotal) + nothingNote(q, res.filesTotal);
     return text + files.map(f => f + '\n').join('');
   }
-  // Context lines take at most part of the space and are the first to go: a match is never left out
-  // because of the context around it, and at least one is always listed.
-  let body = '';
-  let shown = 0;
-  let contextCut = false;
-  for (const r of res.rows) {
-    if (!r.isContext && shown >= q.maxResults) break;
+  // The matches are chosen first (at least one), context gets the space they leave: a match is never
+  // left out because of the context around it.
+  const lineOf = (r) => {
     const sep = r.isContext ? '-' : ':';
     const content = r.text.length > MAX_LINE_CHARS ? `${r.text.slice(0, MAX_LINE_CHARS)}… (${r.text.length} characters)` : r.text;
-    const line = `${r.file}${sep}${r.line}${sep}${content}\n`;
-    if (r.isContext) {
-      if (contextCut || body.length + line.length > maxChars * 0.7) { contextCut = true; continue; }
-    } else if (shown && body.length + line.length > maxChars) {
-      break;
+    return `${r.file}${sep}${r.line}${sep}${content}\n`;
+  };
+  let left = maxChars;
+  let shown = 0;
+  for (const r of res.rows) {
+    if (r.isContext) continue;
+    const size = lineOf(r).length;
+    if (shown >= q.maxResults || (shown && size > left)) break;
+    left -= size;
+    shown++;
+  }
+  let body = '';
+  let printed = 0;
+  let contextCut = false;
+  for (const r of res.rows) {
+    const line = lineOf(r);
+    if (!r.isContext) {
+      if (printed === shown) break;
+      body += line;
+      printed++;
+    } else if (!contextCut && line.length <= left) {
+      body += line;
+      left -= line.length;
+    } else {
+      contextCut = true;
     }
-    body += line;
-    if (!r.isContext) shown++;
   }
   let text = `## grep: \`${q.pattern}\`${where}\nFound **${res.total}** matches`;
   if (res.filesTotal) text += ` in **${res.filesTotal}** file(s)`;
