@@ -146,6 +146,9 @@ Other path-related rules:
 - `magento_complexity` also rejects a `module` that is not of the form `Vendor_Module`.
 - `magento_index` is not confined to `MAGENTO_ROOT`: its `path` is resolved against the server's working directory and must be an existing directory; anything else is refused. The index is written to the configured `MAGECTOR_DB`, replacing the current project's index.
 
+- `magento_read` and `magento_grep` accept in `root` only a name configured in `MAGECTOR_EXTRA_ROOTS`, never a path; `path` is then confined to that root in the same way.
+- Their `ref` must look like a git ref (no leading `-`, no `..`). git runs without a shell; every transport is refused, so nothing is fetched, also not on demand from a partial clone; file content is read with `git cat-file`, which runs no filters from the repository's config.
+
 The confinement only stops reads outside `MAGENTO_ROOT`. Everything inside it is readable by `magento_read` and `magento_grep`, including `app/etc/env.php` (database password, crypt key). Do not run the server against a root that holds production secrets.
 
 ### Git refs in `magento_analyze_diff`
@@ -394,11 +397,14 @@ npx magector snapshot save <file> [path]   # Index, then archive the index + PHP
 npx magector snapshot load <file> [path]   # Restore an archive into a root
 npx magector snapshot info <file>          # Version, root and entries of an archive
 npx magector mcp                # Start MCP server
+npx magector call <tool> '<json>'   # Call one MCP tool and print its answer (exit 1: tool error, 2: usage)
 npx magector version            # Print the version (also --version, -V)
 npx magector help               # Show help
 ```
 
 Options: `search` `-l, --limit <n>` (default 10), `-f, --format text|json`; `init` and `index` `--threads <n>`, `--batch-size <n>`, `--force`; `describe` `--force`; `snapshot save` `--no-index`; `snapshot load` `--update`.
+
+`call` runs a tool from the shell, so its answer can be piped: `npx magector call magento_grep '{"pattern":"getSku","path":"vendor/acme","filesOnly":true}' | head`. The `magento_` prefix may be left out. It uses the running primary instance when there is one and never starts an index or a serve process of its own.
 
 Put the path first when you pass both a path and options. `init` takes the first argument that does not start with `-` as the path, so `init --threads 2 /path` would use `2` as the path. `describe` takes the argument right after `describe` as the path: use `npx magector describe . --force` or `npx magector describe /path/to/magento --force`, not `npx magector describe --force`.
 
@@ -429,6 +435,9 @@ The `describe` command and `magento_describe` MCP tool require a LiteLLM API key
 | `MAGECTOR_SERVE_IDLE_SEC` | Stop the serve process (and free the memory of the index and the model) after this many seconds without a query that needs the index. The next such query starts it again; grep and other light commands run as a one-shot `magector-core request` meanwhile. `0` = never stop. | `0` |
 | `MAGECTOR_SERVE_KEEP_SEC` | Idle time used instead of `MAGECTOR_SERVE_IDLE_SEC` while the index is used often (see next row). | `14400` (4 h) |
 | `MAGECTOR_SERVE_KEEP_IF_DAILY` | Index uses (search, describe, stats) in the last 24 h from which `MAGECTOR_SERVE_KEEP_SEC` applies. `0` turns the rule off. | `10` |
+| `MAGECTOR_ROLE` | `client`: this instance only joins a primary that runs elsewhere (for example a service) and never becomes the primary itself; it also leaves a primary of another version running. Without a primary, tools use their cold fallbacks. | — (first instance becomes the primary) |
+| `MAGECTOR_EXTRA_ROOTS` | Other Magento trees `magento_read` and `magento_grep` may read with their `root` argument, by name: `de=/srv/shop-de;fr=/srv/shop-fr` (absolute paths). They are read as files; the index covers `MAGENTO_ROOT` only. | — |
+| `MAGECTOR_LOG_MAX_MB` | When an instance starts and `.magector/magector.log` is larger than this, the log moves to `magector.log.1` (one generation is kept). `0` = never. | `10` |
 | `MAGECTOR_PHP_LIST_TTL_MS` | How long the list of all PHP files (event dispatchers) is reused before the tree is walked again. | `30000` |
 | `MAGECTOR_AUTO_INDEX` | `0`: the MCP server never starts an index (none, or an incompatible one) — for CI and agent jobs that bring their own index. The structural tools work without one; semantic search reports it is missing. | `1` (index in the background) |
 | `MAGECTOR_PREWARM_PHP` | `1`: read the PHP class hierarchy and the event dispatch sites in the background after the MCP server starts, in every instance, so the first `find_event_dispatchers` / `find_implementors` call does not read the tree; `0`: never — their first call reads the tree (seconds on a large project). Unset: in the primary instance only (the one that owns the serve process), except with `MAGECTOR_AUTO_INDEX=0`, which keeps background CPU off. | primary instance (off with `MAGECTOR_AUTO_INDEX=0`) |
@@ -572,7 +581,7 @@ affects.
 
 | Tool | Returns | Can return less when … |
 |------|---------|------------------------|
-| `magento_find_plugin` | *DI Plugin Registrations*: superset (marked) — declarations on the class, its parents and interfaces, the real class of a virtual type; *Effective state*: exact merge by plugin name in module load order; per plugin method: *does not run* when the target method is final / static / non-public / never intercepted / missing, the class is final or implements `NoninterceptableInterface`. First block: semantic | a parent or interface cannot be read (no PHP file); plugins are added at runtime without di.xml |
+| `magento_find_plugin` | *DI Plugin Registrations*: superset (marked) — declarations on the class, its parents and interfaces, the real class of a virtual type; *Effective state*: exact merge by plugin name in module load order; per plugin method: *does not run* when the target method is final / static / non-public / never intercepted / missing, the class is final or implements `NoninterceptableInterface`. With `includeSimilar`, the last block: semantic | a parent or interface cannot be read (no PHP file); plugins are added at runtime without di.xml |
 | `magento_find_preference` | Exact: effective preference per area, superseded and ignored declarations, the class finally instantiated. Then semantic related files | `app/etc/config.php` is missing (load order is then approximated from `<sequence>`) |
 | `magento_find_observer` | Superset (marked): every declaration incl. ones that only disable or modify an observer, with area; *Effective state*: exact merge by observer name | — |
 | `magento_find_event_flow`, `magento_find_event_dispatchers` | Observers: as `find_observer`. Dispatchers: literal `dispatch('event')` calls, and names built from a property or class constant of the class that runs the code (`$this->_eventPrefix . '_save_after'`), resolved per concrete subclass through every trait and parent, from a `di.xml` constructor argument (area, virtual type); a name partly known only at runtime is listed as possible (`controller_action_predispatch_*`) | a part computed by a method call or a request value stays `*`; a dispatch added to a file that had none shows in the next session |
@@ -642,7 +651,7 @@ disabled with `disabled="true"` as active.
 |------|------------|-------------|
 | `magento_find_config` | `query`*, `configType` (di/routes/system/events/webapi/module/layout/other) | Find XML configuration (di.xml, events.xml, routes.xml, system.xml, webapi.xml, module.xml, layout) |
 | `magento_find_template` | `query`*, `area` (frontend/adminhtml/base) | Find PHTML template files for frontend or admin rendering |
-| `magento_find_plugin` | `targetClass`, `targetMethod` | Find interceptor plugins (before/after/around methods) and their di.xml declarations, with DI area; resolves plugin PHP files and extracts the interceptor method signatures |
+| `magento_find_plugin` | `targetClass`, `targetMethod`, `includeSimilar` (default false) | Which plugins are active on a class, then all their di.xml declarations with DI area; resolves plugin PHP files and extracts the interceptor methods. `includeSimilar` adds plugin code that is only semantically similar |
 | `magento_find_fieldset` | `fieldset`, `aspect` | Find fieldset.xml definitions controlling data copy between entities (order→quote, quote→order). Shows fields per aspect (to_order, to_edit) |
 | `magento_find_observer` | `eventName`* | Find event observers and events.xml declarations |
 | `magento_find_preference` | `interfaceName`* | Find DI preference overrides -- which class implements an interface |
@@ -702,8 +711,8 @@ disabled with `disabled="true"` as active.
 | `magento_describe` | `force` (default false) | Generate LLM descriptions for di.xml files (requires `LITELLM_API_KEY`), stored in `.magector/sqlite.db`, then re-index the described files |
 | `magento_stats` | — | View index statistics |
 | `magento_batch` | `queries`* (max 10 items of `{tool, args}`) | Run up to 10 calls in parallel in one MCP round trip. Supported tools: `magento_search`, `find_class`, `find_method`, `find_plugin`, `find_observer`, `find_config`, `find_event_flow`, `find_di_wiring`, `find_callers`, `module_structure`, `trace_dependency`, `impact_analysis`, `trace_config`, `grep`, `read`, `ast_search`, `find_dataobject_issues`, `find_null_risks` (all with the `magento_` prefix); any other tool returns "Unsupported batch tool" |
-| `magento_grep` | `pattern`*, `path`, `include` (default `*.php`), `ignoreCase` (default false), `maxResults` (default 50), `context` (default 4), `filesOnly` (default false) | Exact text/regex search across PHP/XML/PHTML files. Runs in the Rust core (files matched in parallel; a one-shot `magector-core request` while serve sleeps), falling back to `grep -rn -E`. `filesOnly` works like `grep -l` |
-| `magento_read` | `path`*, `startLine`, `endLine`, `methodName` | Read a file, a line range, or only one method (`methodName`), which returns far fewer tokens than the whole file |
+| `magento_grep` | `pattern`*, `path`, `include` (default `*.{php,xml,graphqls,phtml}`), `ignoreCase` (default false), `maxResults` (default 50, matches without their context lines), `context` (default 4), `filesOnly` (default false), `excludeTests` (default false), `ref`, `root` | Exact text/regex search across PHP/XML/GraphQL/PHTML files. States the total number of matches and says when it lists only a part. `ref` searches a git branch, tag or commit of the repository that holds `path` (`git grep`); `root` a tree in `MAGECTOR_EXTRA_ROOTS`. Runs in the Rust core (files matched in parallel; a one-shot `magector-core request` while serve sleeps), falling back to `grep -rn -E`. `filesOnly` works like `grep -l` |
+| `magento_read` | `path`*, `startLine`, `endLine`, `methodName`, `ref`, `root` | Read a file, a line range, or only one method (`methodName`), which returns far fewer tokens than the whole file. `ref` reads it at a git branch, tag or commit; `root` from a tree in `MAGECTOR_EXTRA_ROOTS` |
 | `magento_trace_api` | `url`, `interfaceName`, `method` (GET/PUT/POST/DELETE) | Trace a REST/GraphQL API endpoint from URL to implementation: webapi.xml → service interface → DI preference → method body |
 | `magento_trace_config` | `configPath`, `keyword` | Trace a config path end-to-end: system.xml admin definition → PHP classes that consume the value → DB values from config-data exports. Accepts an exact path or a keyword |
 | `magento_find_trigger` | `triggerName`, `tableName` | Find database triggers across the codebase |
@@ -1349,7 +1358,7 @@ Not implemented yet:
 
 ## Troubleshooting
 
-All MCP server activity is logged to `.magector/magector.log` in the Magento project root. The log persists across MCP restarts and uses the format:
+All MCP server activity is logged to `.magector/magector.log` in the Magento project root. The log persists across MCP restarts (see `MAGECTOR_LOG_MAX_MB` for its rotation) and uses the format:
 
 ```
 [2026-04-12T18:30:00.000Z] [LEVEL] message
@@ -1363,7 +1372,7 @@ All MCP server activity is logged to `.magector/magector.log` in the Magento pro
 | `WARN` | Recoverable issues: slow grep queries (>5s), missing data.db, file read errors, serve process disconnects, failed enrichment |
 | `ERR` | Failures: AST query errors, serve process errors, tool execution errors |
 | `REQ` | Every tool call with full input parameters (JSON) |
-| `RES` | Tool completion with elapsed time in milliseconds |
+| `RES` | Tool completion: elapsed time, number of results (when the answer states one), answer size, client name and PID |
 | `QUERY` | Rust serve process queries (search, feedback) |
 | `CACHE` | Search cache hits |
 | `INDEX` | Background reindex progress |
@@ -1397,7 +1406,7 @@ grep 'server starting\|Config:\|primary\|Serve process' .magector/magector.log |
 
 ### What Gets Logged
 
-Every tool call logs `[REQ]` with input parameters and `[RES]` with elapsed time. Additionally:
+Every tool call logs `[REQ]` with input parameters and `[RES]` with elapsed time, result count, answer size and client (`results=0` finds searches that found nothing). Additionally:
 
 - **`magento_ast_search`** — tree-sitter pattern, target path, execution time, result count, query errors
 - **`magento_batch`** — query list on entry, per-sub-tool timing and errors

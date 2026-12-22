@@ -1427,7 +1427,10 @@ fn handle_grep_command(req: &serde_json::Value) -> String {
         _ => return r#"{"ok":false,"error":"Missing 'magento_root' field"}"#.to_string(),
     };
     let search_path = req.get("path").and_then(|v| v.as_str()).unwrap_or(".");
-    let include = req.get("include").and_then(|v| v.as_str()).unwrap_or("*.php");
+    let include = req
+        .get("include")
+        .and_then(|v| v.as_str())
+        .unwrap_or("*.{php,xml,graphqls,phtml}");
     let context_lines = req.get("context").and_then(|v| v.as_u64()).unwrap_or(4) as usize;
     let max_results = {
         let mr = req.get("max_results").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
@@ -1435,6 +1438,7 @@ fn handle_grep_command(req: &serde_json::Value) -> String {
     };
     let files_only = req.get("files_only").and_then(|v| v.as_bool()).unwrap_or(false);
     let ignore_case = req.get("ignore_case").and_then(|v| v.as_bool()).unwrap_or(false);
+    let exclude_tests = req.get("exclude_tests").and_then(|v| v.as_bool()).unwrap_or(false);
 
     // Build regex
     let regex_pattern = if ignore_case {
@@ -1463,13 +1467,19 @@ fn handle_grep_command(req: &serde_json::Value) -> String {
     let mg_root_prefix = format!("{}/", mg_root);
     let mut matches_output: Vec<serde_json::Value> = Vec::new();
     let mut matched_files: Vec<String> = Vec::new();
-    let mut hit_limit = false;
 
     // Candidate files in walk order, then read and matched in parallel. A file is first tested
     // whole with a multi-line copy of the pattern (a line match is always a whole-file match), so
     // only the few files that can match are split into lines.
     let candidates: Vec<std::path::PathBuf> = WalkDir::new(&target)
         .into_iter()
+        .filter_entry(|e| {
+            // test directories below the searched path (the path itself is what was asked for)
+            !(exclude_tests
+                && e.depth() > 0
+                && e.file_type().is_dir()
+                && matches!(e.file_name().to_str(), Some("Test" | "Tests" | "test" | "tests")))
+        })
         .filter_map(|e| e.ok())
         .filter(|e| e.file_type().is_file())
         .filter(|e| {
@@ -1512,11 +1522,17 @@ fn handle_grep_command(req: &serde_json::Value) -> String {
         found.into_iter().map(|(_, p, c, i)| (p, c, i)).collect()
     };
 
-    'file_walk: for (file_path, content, match_line_indices) in &hits {
+    // The totals count every match, listed or not: the caller must be able to say "50 of 533".
+    // max_results limits matching lines (or files); their context lines come on top.
+    let files_total = hits.len();
+    let matches_total: usize = hits.iter().map(|(_, _, idx)| idx.len()).sum();
+    let mut listed = 0usize;
+
+    for (file_path, content, all_match_indices) in &hits {
+        if listed >= max_results {
+            break;
+        }
         let file_path = file_path.as_path();
-        let lines: Vec<&str> = content.lines().collect();
-        let mut file_has_match = false;
-        let match_line_indices = match_line_indices.clone();
 
         // Relative path for output
         let rel_path = file_path
@@ -1527,15 +1543,17 @@ fn handle_grep_command(req: &serde_json::Value) -> String {
 
         if files_only {
             matched_files.push(rel_path);
-            if matched_files.len() >= max_results {
-                break 'file_walk;
-            }
+            listed += 1;
             continue;
         }
+        let lines: Vec<&str> = content.lines().collect();
+        let match_line_indices =
+            &all_match_indices[..all_match_indices.len().min(max_results - listed)];
+        listed += match_line_indices.len();
 
         // Build context ranges for each match, merging overlaps
         let mut ranges: Vec<(usize, usize)> = Vec::new();
-        for &idx in &match_line_indices {
+        for &idx in match_line_indices {
             let start = idx.saturating_sub(context_lines);
             let end = (idx + context_lines).min(lines.len().saturating_sub(1));
             if let Some(last) = ranges.last_mut() {
@@ -1549,7 +1567,7 @@ fn handle_grep_command(req: &serde_json::Value) -> String {
         }
 
         let match_set: std::collections::HashSet<usize> =
-            match_line_indices.iter().copied().collect();
+            all_match_indices.iter().copied().collect();
 
         for (range_start, range_end) in &ranges {
             for i in *range_start..=*range_end {
@@ -1560,32 +1578,28 @@ fn handle_grep_command(req: &serde_json::Value) -> String {
                     "text": lines[i],
                     "is_context": !is_match_line,
                 }));
-                if !file_has_match && is_match_line {
-                    file_has_match = true;
-                }
-                if matches_output.len() >= max_results {
-                    hit_limit = true;
-                    break 'file_walk;
-                }
             }
         }
     }
 
     if files_only {
-        let total = matched_files.len();
         match serde_json::to_string(&matched_files) {
             Ok(json) => format!(
-                r#"{{"ok":true,"data":{{"files":{},"total":{}}}}}"#,
-                json, total
+                r#"{{"ok":true,"data":{{"files":{},"total":{},"truncated":{}}}}}"#,
+                json,
+                files_total,
+                files_total > listed
             ),
             Err(e) => format!(r#"{{"ok":false,"error":"Serialize error: {}"}}"#, e),
         }
     } else {
-        let total = matches_output.len();
         match serde_json::to_string(&matches_output) {
             Ok(json) => format!(
-                r#"{{"ok":true,"data":{{"matches":{},"total":{},"truncated":{}}}}}"#,
-                json, total, hit_limit
+                r#"{{"ok":true,"data":{{"matches":{},"total":{},"files_total":{},"truncated":{}}}}}"#,
+                json,
+                matches_total,
+                files_total,
+                matches_total > listed
             ),
             Err(e) => format!(r#"{{"ok":false,"error":"Serialize error: {}"}}"#, e),
         }
@@ -1948,6 +1962,54 @@ class Helper
         assert!(
             matches.len() <= 3,
             "Should respect max_results limit"
+        );
+    }
+
+    /// Two matches in Cart.php, one in Helper.php: a limit must not change the reported totals.
+    #[test]
+    fn test_grep_totals_count_every_match() {
+        let dir = setup_test_dir();
+        let run = |o: serde_json::Value| -> serde_json::Value {
+            serde_json::from_str(&handle_grep_command(&make_grep_request(&dir, o))).unwrap()
+        };
+        let resp = run(serde_json::json!({"max_results": 1, "context": 2}));
+        let rows = resp["data"]["matches"].as_array().unwrap();
+        let listed = rows.iter().filter(|m| m["is_context"] == false).count();
+        assert_eq!(listed, 1, "context lines do not use up max_results: {}", resp);
+        assert!(rows.len() > 1, "the match keeps its context: {}", resp);
+        assert_eq!(resp["data"]["total"], 3);
+        assert_eq!(resp["data"]["files_total"], 2);
+        assert_eq!(resp["data"]["truncated"], true);
+
+        let resp = run(serde_json::json!({"max_results": 3}));
+        assert_eq!(resp["data"]["truncated"], false, "exactly the limit is complete");
+
+        let resp = run(serde_json::json!({"max_results": 1, "files_only": true}));
+        assert_eq!(resp["data"]["files"].as_array().unwrap().len(), 1);
+        assert_eq!(resp["data"]["total"], 2);
+        assert_eq!(resp["data"]["truncated"], true);
+    }
+
+    #[test]
+    fn test_grep_exclude_tests_and_default_include() {
+        let dir = setup_test_dir();
+        let test_dir = dir.path().join("vendor/acme/module-cart/Test/Unit");
+        fs::create_dir_all(&test_dir).unwrap();
+        fs::write(test_dir.join("CartTest.php"), "<?php $cart->setCouponCode('x');\n").unwrap();
+        let count = |o: serde_json::Value| -> u64 {
+            let mut req = make_grep_request(&dir, o);
+            req.as_object_mut().unwrap().remove("include");
+            let resp: serde_json::Value = serde_json::from_str(&handle_grep_command(&req)).unwrap();
+            resp["data"]["total"].as_u64().unwrap()
+        };
+        // 2 PHP + config.xml + the test: XML is read without an explicit include
+        assert_eq!(count(serde_json::json!({"files_only": true})), 4);
+        assert_eq!(count(serde_json::json!({"files_only": true, "exclude_tests": true})), 3);
+        // a test directory asked for by path is searched
+        assert_eq!(
+            count(serde_json::json!({"files_only": true, "exclude_tests": true,
+                "path": "vendor/acme/module-cart/Test"})),
+            1
         );
     }
 
